@@ -60,7 +60,7 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
     tokenize_loop: switch (State.start) {
         .start => switch (text[i]) {
             //Single char tokens
-            '(', ')', '{', '}', '[', ']', ';', ',', '"', '\'', '.' => |c| {
+            '(', ')', '{', '}', '[', ']', ';', ',', '"', '\'', '.', ':', '?' => |c| {
                 const str = try string_table.put(text[i .. i + 1]);
                 try tokens.append(gpa, .{ .str = str, .offset = i, .length = 1, .type = Constants.get(&.{c}) orelse std.debug.panic("unkown char {c} {d}", .{ c, c }) });
                 i += 1;
@@ -213,6 +213,7 @@ pub const TokenType = enum {
     super_keyword,
     while_keyword,
     var_keyword,
+    void_keyword,
 
     //Symbols
     lparen,
@@ -248,6 +249,8 @@ pub const TokenType = enum {
     pipepipe,
 
     semicolon,
+    colon,
+    question,
 };
 const Modifiers = std.StaticStringMap(TokenType).initComptime(.{
     .{ "l", .number_long },
@@ -262,6 +265,7 @@ const Constants = std.StaticStringMap(TokenType).initComptime(.{
     .{ "[", .lbracket },
     .{ "]", .rbracket },
     .{ ";", .semicolon },
+    .{ ":", .colon },
     .{ ".", .dot },
     .{ ",", .comma },
     .{ "\"", .doublequote },
@@ -317,12 +321,14 @@ const Constants = std.StaticStringMap(TokenType).initComptime(.{
     .{ "super", .super_keyword },
     .{ "while", .while_keyword },
     .{ "var", .var_keyword },
+    .{ "void", .void_keyword },
     .{ "+", .plus },
     .{ "-", .minus },
     .{ "/", .slash },
     .{ "*", .star },
     .{ "=", .equal },
     .{ "\\", .backslash },
+    .{ "?", .question },
 });
 
 pub fn extract(gpa: std.mem.Allocator, T: type, items: []T, comptime field_name: []const u8) ![]@FieldType(T, field_name) {

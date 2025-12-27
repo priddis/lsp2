@@ -4,32 +4,16 @@ const Tokenizer = @import("Tokenizer.zig");
 const Parser = @import("Parser.zig");
 const Ast = @import("Ast.zig");
 
-var debug_allocator: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .init;
+var debug_allocator: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .{ .requested_memory_limit = 4000 };
+
 pub fn main() !void {
-    var gpa, _ = gpa: {
+    const gpa, _ = gpa: {
         break :gpa switch (@import("builtin").mode) {
             .Debug, .ReleaseSafe => .{ debug_allocator.allocator(), true },
             .ReleaseFast, .ReleaseSmall => .{ std.heap.smp_allocator, false },
         };
     };
     defer std.debug.print("memory requested {d}", .{debug_allocator.total_requested_bytes});
-
-    const project: []const u8 = "/var/home/mp/jdk/";
-    var it = try std.fs.cwd().openDir(project, .{
-        .iterate = true,
-        .access_sub_paths = true,
-        .no_follow = true,
-    });
-    defer it.close();
-    var string_table = StringTable.init(gpa);
-
-    //const tokens = try Tokenizer.tokenize(" a int long class\x00", &string_table, gpa);
-    //for (tokens.items) |t| {
-    //    std.debug.print("\n{s}", .{@tagName(t.type)});
-    //}
-    var walker = try it.walk(gpa);
-    var buf = try gpa.alloc(u8, mb(10));
-    defer gpa.free(buf);
 
     const mainClass: [:0]const u8 =
         \\package com.mp;
@@ -52,29 +36,14 @@ pub fn main() !void {
         \\
         \\}
     ;
+
+    var string_table = StringTable.init(gpa);
     var ast = try Parser.parse(mainClass, &string_table, gpa);
     defer ast.deinit();
-
-    if (true) {
-        return;
-    }
-    while (walker.next() catch @panic("Error walking")) |entry| {
-        if (entry.kind == .file and
-            entry.basename.len > 5 and
-            std.mem.eql(u8, ".java", entry.basename[entry.basename.len - 5 ..]))
-        {
-            const source_file = try entry.dir.openFile(entry.basename, .{});
-            defer source_file.close();
-
-            const bytes_read = source_file.read(buf) catch std.debug.panic("Error reading {s}\n", .{entry.basename});
-            buf[bytes_read] = 0;
-            _ = try Parser.parse(buf, &string_table, gpa);
-            //for (tokens.items) |t| {
-            //    std.debug.print("{s} ", .{@tagName(t.type)});
-            //}
-            //try split_tokenize(buf, &string_table);
-        }
-    }
+    var stdout_buffer: [1024]u8 = undefined;
+    var stdout = std.fs.File.stdout().writer(&stdout_buffer);
+    try ast.print(&stdout.interface);
+    return;
 }
 pub fn mb(comptime bytes: usize) usize {
     return bytes * 1024 * 1024;
@@ -87,6 +56,48 @@ fn split_tokenize(buf: []const u8, string_table: *StringTable) !void {
     }
 }
 
-test {
-    std.testing.refAllDecls(@This());
+test "private_field" {
+    const gpa = std.testing.allocator;
+    var buf: [1024 * 10]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+
+    var string_table = StringTable.init(gpa);
+    defer string_table.deinit();
+    const mainClass =
+        \\package com.mp;
+        \\import java.util.ArrayList;
+        \\import java.concurrent;
+        \\
+        \\public class Main {
+        \\
+        \\            public static void main() {
+        \\
+        \\            }
+        \\
+        \\            private Long c = 1L;
+        \\}
+    ;
+    var ast = try Parser.parse(mainClass, &string_table, gpa);
+    defer ast.deinit();
+    try ast.print(&w);
+    const expected =
+        \\PackageDecl(package)
+        \\  Identifier(com)
+        \\  Identifier(mp)
+        \\ImportDecl(import)
+        \\  Identifier(java)
+        \\  Identifier(util)
+        \\  Identifier(ArrayList)
+        \\ImportDecl(import)
+        \\  Identifier(java)
+        \\  Identifier(concurrent)
+        \\PublicClassDecl(Main)
+        \\  PublicMethodDecl(main)
+        \\    Type(void)
+        \\    Block({)
+        \\  PrivateFieldDecl(c)
+        \\    Type(Long)
+        \\    Literal(1L)
+    ;
+    try std.testing.expectEqualStrings(expected, buf[0..expected.len]);
 }

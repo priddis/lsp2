@@ -36,7 +36,7 @@ const SliceAdapter = struct {
     }
 };
 pub const StringHandle = struct {
-    x: usize,
+    x: u32,
 
     pub fn equals(self: *const StringHandle, other: ?StringHandle) bool {
         return if (other) |o| self.x == o.x else false;
@@ -53,9 +53,8 @@ pub fn deinit(self: *@This()) void {
 }
 
 pub fn toSlice(self: @This(), str: StringHandle) []const u8 {
-    _ = self;
-    _ = str;
-    return &.{};
+    const cast: [*:0]const u8 = @ptrCast(self.string_bytes.items.ptr);
+    return mem.span(cast + str.x);
 }
 
 pub fn put(self: *@This(), string: []const u8) !StringHandle {
