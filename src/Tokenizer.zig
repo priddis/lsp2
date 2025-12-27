@@ -8,38 +8,52 @@ const State = enum {
     identifier,
 };
 
-const Token = struct {
+pub const Token = struct {
     str: StringHandle,
     type: TokenType,
     offset: usize,
     length: usize,
 };
 
-pub const TokenStream = struct {
+pub const TokenList = struct {
     tokens: std.ArrayListUnmanaged(Token),
     index: usize,
 
-    pub fn next(self: *TokenStream) ?Token {
-        self.index += 1;
+    pub fn next(self: *TokenList) ?Token {
+        defer self.index += 1;
         if (self.index >= self.tokens.items.len) {
             return null;
         }
         return self.tokens.items[self.index];
     }
 
-    pub fn advance(self: TokenStream) void {
+    pub fn advance(self: *TokenList) void {
         self.index += 1;
     }
 
-    pub fn peek(self: TokenStream) ?Token {
-        if (self.index >= self.tokens.len) {
+    pub fn peek(self: TokenList) ?Token {
+        if (self.index >= self.tokens.items.len) {
             return null;
         }
-        return self.tokens[self.index];
+        return self.tokens.items[self.index];
+    }
+
+    pub fn peekLeft(self: TokenList, offset: u8) ?Token {
+        if (offset > self.index or self.index - offset >= self.tokens.items.len) {
+            return null;
+        }
+        return self.tokens.items[self.index - offset];
+    }
+
+    pub fn peekRight(self: TokenList, offset: u8) ?Token {
+        if (self.index + offset >= self.tokens.items.len) {
+            return null;
+        }
+        return self.tokens.items[self.index + offset];
     }
 };
 
-pub fn tokenize(text: []const u8, string_table: *StringTable, gpa: std.mem.Allocator) !TokenStream {
+pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.Allocator) !TokenList {
     var i: usize = 0;
     var tokens: std.ArrayListUnmanaged(Token) = .empty;
     var next_token: Token = undefined;
@@ -75,7 +89,7 @@ pub fn tokenize(text: []const u8, string_table: *StringTable, gpa: std.mem.Alloc
                 continue :tokenize_loop .start;
             },
             0 => break :tokenize_loop,
-            else => std.debug.panic("Unknown token '{c}'", .{text[i]}),
+            else => std.debug.panic("Unknown token '{c}' '{d}' at pos {d}", .{ text[i], text[i], i }),
         },
         .numeric => switch (text[i]) {
             '0'...'9' => {
@@ -141,7 +155,7 @@ pub fn tokenize(text: []const u8, string_table: *StringTable, gpa: std.mem.Alloc
     return .{ .tokens = tokens, .index = 0 };
 }
 
-const TokenType = enum {
+pub const TokenType = enum {
     identifier,
     annotation,
     number,
@@ -188,7 +202,6 @@ const TokenType = enum {
     final_keyword,
     interface_keyword,
     static_keyword,
-    void_keyword,
     class_keyword,
     finally_keyword,
     long_keyword,
@@ -219,6 +232,7 @@ const TokenType = enum {
     percent,
     plus,
     minus,
+    comma,
 
     greaterthan,
     greaterthanorequal,
@@ -245,9 +259,13 @@ const Constants = std.StaticStringMap(TokenType).initComptime(.{
     .{ ")", .rparen },
     .{ "{", .lcurly },
     .{ "}", .rcurly },
+    .{ "[", .lbracket },
+    .{ "]", .rbracket },
     .{ ";", .semicolon },
     .{ ".", .dot },
-    .{ ";", .semicolon },
+    .{ ",", .comma },
+    .{ "\"", .doublequote },
+    .{ "'", .singlequote },
 
     .{ "abstract", .abstract_keyword },
     .{ "continue", .continue_keyword },
@@ -265,37 +283,36 @@ const Constants = std.StaticStringMap(TokenType).initComptime(.{
     .{ "private", .private_keyword },
     .{ "this", .this_keyword },
     .{ "break", .break_keyword },
+    .{ "byte", .byte_keyword },
     .{ "double", .double_keyword },
     .{ "implements", .implements_keyword },
     .{ "protected", .protected_keyword },
     .{ "throw", .throw_keyword },
-    .{ "byte", .byte_keyword },
     .{ "else", .else_keyword },
     .{ "import", .import_keyword },
     .{ "public", .public_keyword },
     .{ "throws", .throws_keyword },
     .{ "case", .case_keyword },
+    .{ "char", .char_keyword },
     .{ "enum", .enum_keyword },
     .{ "instanceof", .instanceof_keyword },
+    .{ "int", .int_keyword },
     .{ "return", .return_keyword },
+    .{ "short", .short_keyword },
     .{ "transient", .transient_keyword },
     .{ "catch", .catch_keyword },
     .{ "extends", .extends_keyword },
-    .{ "int", .int_keyword },
-    .{ "short", .short_keyword },
+    .{ "float", .float_keyword },
     .{ "try", .try_keyword },
-    .{ "char", .char_keyword },
     .{ "final", .final_keyword },
     .{ "interface", .interface_keyword },
     .{ "static", .static_keyword },
-    .{ "void", .void_keyword },
     .{ "class", .class_keyword },
     .{ "finally", .finally_keyword },
     .{ "long", .long_keyword },
     .{ "strictfp", .strictfp_keyword },
     .{ "volatile", .volatile_keyword },
     .{ "const", .const_keyword },
-    .{ "float", .float_keyword },
     .{ "native", .native_keyword },
     .{ "super", .super_keyword },
     .{ "while", .while_keyword },
@@ -307,8 +324,16 @@ const Constants = std.StaticStringMap(TokenType).initComptime(.{
     .{ "=", .equal },
     .{ "\\", .backslash },
 });
+
+pub fn extract(gpa: std.mem.Allocator, T: type, items: []T, comptime field_name: []const u8) ![]@FieldType(T, field_name) {
+    const result = try gpa.alloc(@FieldType(T, field_name), items.len);
+    for (0..items.len) |i| {
+        result[i] = @field(items[i], field_name);
+    }
+    return result;
+}
+
 test "keyword" {
-    const extract = @import("test.zig").extract;
     var debug_alloc: std.heap.DebugAllocator(.{}) = .init;
     const gpa = debug_alloc.allocator();
     var string_table = StringTable.init(gpa);
@@ -320,12 +345,11 @@ test "keyword" {
     };
 
     const tokens = try tokenize(code, &string_table, gpa);
-    const token_types = try extract(gpa, Token, tokens.items, "type");
+    const token_types = try extract(gpa, Token, tokens.tokens.items, "type");
     try std.testing.expectEqualSlices(TokenType, &expected, token_types);
 }
 
 test "basic addition" {
-    const extract = @import("test.zig").extract;
     var debug_alloc: std.heap.DebugAllocator(.{}) = .init;
     const gpa = debug_alloc.allocator();
     var string_table = StringTable.init(gpa);
@@ -351,6 +375,6 @@ test "basic addition" {
     };
 
     const tokens = try tokenize(code, &string_table, gpa);
-    const token_types = try extract(gpa, Token, tokens.items, "type");
+    const token_types = try extract(gpa, Token, tokens.tokens.items, "type");
     try std.testing.expectEqualSlices(TokenType, &expected, token_types);
 }

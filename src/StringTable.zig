@@ -47,6 +47,11 @@ pub fn init(gpa: std.mem.Allocator) @This() {
     return .{ .string_bytes = .{}, .string_table = .{}, .gpa = gpa };
 }
 
+pub fn deinit(self: *@This()) void {
+    self.string_bytes.deinit(self.gpa);
+    self.string_table.deinit(self.gpa);
+}
+
 pub fn toSlice(self: @This(), str: StringHandle) []const u8 {
     _ = self;
     _ = str;

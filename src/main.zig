@@ -2,6 +2,7 @@ const std = @import("std");
 const StringTable = @import("StringTable.zig");
 const Tokenizer = @import("Tokenizer.zig");
 const Parser = @import("Parser.zig");
+const Ast = @import("Ast.zig");
 
 var debug_allocator: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .init;
 pub fn main() !void {
@@ -30,6 +31,33 @@ pub fn main() !void {
     var buf = try gpa.alloc(u8, mb(10));
     defer gpa.free(buf);
 
+    const mainClass: [:0]const u8 =
+        \\package com.mp;
+        \\import java.util.ArrayList;
+        \\import java.concurrent;
+        \\
+        \\public class Main {
+        \\
+        \\            public static void main() {
+        \\
+        \\            }
+        \\
+        \\            private Long c = 1L;
+        \\
+        \\            private Integer add(int a, float b) {
+        \\                return a + b + c;
+        \\
+        \\            }
+        \\
+        \\
+        \\}
+    ;
+    var ast = try Parser.parse(mainClass, &string_table, gpa);
+    defer ast.deinit();
+
+    if (true) {
+        return;
+    }
     while (walker.next() catch @panic("Error walking")) |entry| {
         if (entry.kind == .file and
             entry.basename.len > 5 and
@@ -40,7 +68,7 @@ pub fn main() !void {
 
             const bytes_read = source_file.read(buf) catch std.debug.panic("Error reading {s}\n", .{entry.basename});
             buf[bytes_read] = 0;
-            try Parser.parse(buf, &string_table, gpa);
+            _ = try Parser.parse(buf, &string_table, gpa);
             //for (tokens.items) |t| {
             //    std.debug.print("{s} ", .{@tagName(t.type)});
             //}
