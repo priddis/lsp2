@@ -25,18 +25,30 @@ pub fn deinit(self: *Ast) void {
     self.nodes.deinit(self.allocator);
 }
 
+pub fn peekTagLeft(self: *Ast, node_index: NodeIndex, offset: usize) Tag {
+    return self.nodes.items(.tag)[@intFromEnum(node_index - offset)];
+}
+pub fn getTag(self: *Ast, node_index: NodeIndex) Tag {
+    return self.nodes.items(.tag)[@intFromEnum(node_index)];
+}
+pub fn getText(self: *Ast, node_index: NodeIndex) StringHandle {
+    return self.nodes.items(.text)[@intFromEnum(node_index)];
+}
+pub fn getOffset(self: *Ast, node_index: NodeIndex) u32 {
+    return self.nodes.items(.text)[@intFromEnum(node_index)];
+}
+
 /// Add a new node to the AST
 /// Returns the index of the new node
-pub fn addNode(self: *Ast, tag: Tag, value: StringHandle, offset: u32) !u32 {
-    try self.nodes.append(
+pub fn addNode(self: *Ast, tag: Tag, value: StringHandle, offset: u32) !NodeIndex {
+    return @enumFromInt(try self.nodes.addOne(
         self.allocator,
         .{
             .tag = tag,
             .text = value,
             .offset = offset,
         },
-    );
-    return @intCast(self.nodes.len - 1);
+    ));
 }
 
 pub fn last(self: *Ast) NodeIndex {

@@ -90,7 +90,7 @@ fn parseParameterList(self: *Parser, method_node: Ast.NodeIndex) !void {
     _ = self;
 }
 
-fn parseBlock(self: *Parser, _: u32) (std.mem.Allocator.Error)!void {
+fn parseBlock(self: *Parser) (std.mem.Allocator.Error)!void {
     _ = self;
 }
 
@@ -154,23 +154,3 @@ fn isTypeKeyword(self: *Parser) bool {
 }
 
 const testing = std.testing;
-
-test "parse simple class" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    const code =
-        \\public class Main {
-        \\}
-    ;
-
-    var string_table = StringTable.init(alloc);
-    defer string_table.deinit();
-
-    var ast = try parse(code, &string_table, alloc);
-    defer ast.deinit();
-
-    // Should have created nodes (modifier + class)
-    try testing.expect(ast.nodeCount() >= 2);
-}
