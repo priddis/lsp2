@@ -46,8 +46,9 @@ fn printNode(self: *Ast, writer: anytype, index: usize, indent: usize) !usize {
     if (self.children_lengths.get(@enumFromInt(index))) |length| {
         const child_start = index + 1;
         const child_end = index + length + 1;
-        for (child_start..child_end) |child_idx| {
-            _ = try self.printNode(writer, child_idx, indent + 1);
+        var child_idx = child_start;
+        while (child_idx < child_end) {
+            child_idx = try self.printNode(writer, child_idx, indent + 1);
         }
         return child_end;
     }
@@ -167,7 +168,7 @@ fn isClassDecl(tag: Ast.Tag) bool {
 
 fn isMethodDecl(tag: Ast.Tag) bool {
     return switch (tag) {
-        .PublicMethodDecl, .PublicAbstractMethodDecl, .PrivateMethodDecl, .PrivateAbstractMethodDecl, .DefaultMethodDecl, .DefaultAbstractMethodDecl, .ProtectedMethodDecl, .ProtectedAbstractMethodDecl => true,
+        .PublicMethodDecl, .PublicAbstractMethodDecl, .PublicStaticMethodDecl, .PrivateMethodDecl, .PrivateAbstractMethodDecl, .PrivateStaticMethodDecl, .DefaultMethodDecl, .DefaultAbstractMethodDecl, .DefaultStaticMethodDecl, .ProtectedMethodDecl, .ProtectedAbstractMethodDecl, .ProtectedStaticMethodDecl => true,
         else => false,
     };
 }
@@ -248,21 +249,29 @@ pub const Tag = enum(u8) {
 
     PublicMethodDecl,
     PublicAbstractMethodDecl,
+    PublicStaticMethodDecl,
     PrivateMethodDecl,
     PrivateAbstractMethodDecl,
+    PrivateStaticMethodDecl,
     DefaultMethodDecl,
     DefaultAbstractMethodDecl,
+    DefaultStaticMethodDecl,
     ProtectedMethodDecl,
     ProtectedAbstractMethodDecl,
+    ProtectedStaticMethodDecl,
 
     PublicFieldDecl,
     PublicAbstractFieldDecl,
+    PublicStaticFieldDecl,
     PrivateFieldDecl,
     PrivateAbstractFieldDecl,
+    PrivateStaticFieldDecl,
     DefaultFieldDecl,
     DefaultAbstractFieldDecl,
+    DefaultStaticFieldDecl,
     ProtectedFieldDecl,
     ProtectedAbstractFieldDecl,
+    ProtectedStaticFieldDecl,
 
     PublicInnerClassDecl,
     PublicAbstractInnerClassDecl,

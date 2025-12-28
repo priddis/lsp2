@@ -63,7 +63,7 @@ test "private_field" {
 
     var string_table = StringTable.init(gpa);
     defer string_table.deinit();
-    const mainClass =
+    const class =
         \\package com.mp;
         \\import java.util.ArrayList;
         \\import java.concurrent;
@@ -77,7 +77,7 @@ test "private_field" {
         \\            private Long c = 1L;
         \\}
     ;
-    var ast = try Parser.parse(mainClass, &string_table, gpa);
+    var ast = try Parser.parse(class, &string_table, gpa);
     defer ast.deinit();
     try ast.print(&w);
     const expected =
@@ -92,12 +92,129 @@ test "private_field" {
         \\  Identifier(java)
         \\  Identifier(concurrent)
         \\PublicClassDecl(Main)
-        \\  PublicMethodDecl(main)
-        \\    Type(void)
+        \\  Type(void)
+        \\  PublicStaticMethodDecl(main)
         \\    Block({)
+        \\  Type(Long)
         \\  PrivateFieldDecl(c)
-        \\    Type(Long)
         \\    Literal(1L)
+    ;
+    try std.testing.expectEqualStrings(expected, buf[0..expected.len]);
+}
+
+test "operator_precedence" {
+    const gpa = std.testing.allocator;
+    var buf: [1024 * 10]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+
+    var string_table = StringTable.init(gpa);
+    defer string_table.deinit();
+    const class =
+        \\public class Arithmetic {
+        \\    public int addThenMultiply() {
+        \\        return 1 + 2 * 3;
+        \\    }
+        \\    public int multiplyThenAdd() {
+        \\        return 2 * 3 + 1;
+        \\    }
+        \\}
+    ;
+    var ast = try Parser.parse(class, &string_table, gpa);
+    defer ast.deinit();
+    try ast.print(&w);
+    const expected =
+        \\PublicClassDecl(Arithmetic)
+        \\  Type(int)
+        \\  PublicMethodDecl(addThenMultiply)
+        \\    Block({)
+        \\      ReturnStatement(return)
+        \\        Literal(1)
+        \\        BinaryOp(1 +)
+        \\        Literal(2)
+        \\        BinaryOp(2 *)
+        \\        Literal(3)
+        \\  Type(int)
+        \\  PublicMethodDecl(multiplyThenAdd)
+        \\    Block({)
+        \\      ReturnStatement(return)
+        \\        Literal(2)
+        \\        BinaryOp(2 *)
+        \\        Literal(3)
+        \\        BinaryOp(3 +)
+        \\        Literal(1)
+    ;
+    try std.testing.expectEqualStrings(expected, buf[0..expected.len]);
+}
+
+test "static_members" {
+    const gpa = std.testing.allocator;
+    var buf: [1024 * 10]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+
+    var string_table = StringTable.init(gpa);
+    defer string_table.deinit();
+    const mainClass =
+        \\public class Utilities {
+        \\    public static int count = 0;
+        \\    private static int limit = 100;
+        \\    protected static void reset() {
+        \\    }
+        \\    private static int getValue() {
+        \\        return 42;
+        \\    }
+        \\}
+    ;
+    var ast = try Parser.parse(mainClass, &string_table, gpa);
+    defer ast.deinit();
+    try ast.print(&w);
+    const expected =
+        \\PublicClassDecl(Utilities)
+        \\  Type(int)
+        \\  PublicStaticFieldDecl(count)
+        \\    Literal(0)
+        \\  Type(int)
+        \\  PrivateStaticFieldDecl(limit)
+        \\    Literal(100)
+        \\  Type(void)
+        \\  ProtectedStaticMethodDecl(reset)
+        \\    Block({)
+        \\  Type(int)
+        \\  PrivateStaticMethodDecl(getValue)
+        \\    Block({)
+        \\      ReturnStatement(return)
+        \\        Literal(42)
+    ;
+    try std.testing.expectEqualStrings(expected, buf[0..expected.len]);
+}
+
+test "string_literals" {
+    const gpa = std.testing.allocator;
+    var buf: [1024 * 10]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+
+    var string_table = StringTable.init(gpa);
+    defer string_table.deinit();
+    const mainClass =
+        \\public class StringTest {
+        \\    private String message = "hello";
+        \\    public String getMessage() {
+        \\        return "world";
+        \\    }
+        \\}
+    ;
+    var ast = try Parser.parse(mainClass, &string_table, gpa);
+    defer ast.deinit();
+    try ast.print(&w);
+    const expected =
+        \\PublicClassDecl(StringTest)
+        \\  Type(String)
+        \\  PrivateFieldDecl(message)
+        \\    Literal(")
+        \\  Type(String)
+        \\  PublicMethodDecl(getMessage)
+        \\    Block({)
+        \\      ReturnStatement(return)
+        \\        Literal(")
     ;
     try std.testing.expectEqualStrings(expected, buf[0..expected.len]);
 }

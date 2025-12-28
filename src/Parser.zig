@@ -896,25 +896,25 @@ const Modifiers = packed struct {
 
     fn getMethodTag(self: Modifiers) Ast.Tag {
         if (self.is_public) {
-            return if (self.is_abstract) .PublicAbstractMethodDecl else .PublicMethodDecl;
+            return if (self.is_static) .PublicStaticMethodDecl else if (self.is_abstract) .PublicAbstractMethodDecl else .PublicMethodDecl;
         } else if (self.is_private) {
-            return if (self.is_abstract) .PrivateAbstractMethodDecl else .PrivateMethodDecl;
+            return if (self.is_static) .PrivateStaticMethodDecl else if (self.is_abstract) .PrivateAbstractMethodDecl else .PrivateMethodDecl;
         } else if (self.is_protected) {
-            return if (self.is_abstract) .ProtectedAbstractMethodDecl else .ProtectedMethodDecl;
+            return if (self.is_static) .ProtectedStaticMethodDecl else if (self.is_abstract) .ProtectedAbstractMethodDecl else .ProtectedMethodDecl;
         } else {
-            return if (self.is_abstract) .DefaultAbstractMethodDecl else .DefaultMethodDecl;
+            return if (self.is_static) .DefaultStaticMethodDecl else if (self.is_abstract) .DefaultAbstractMethodDecl else .DefaultMethodDecl;
         }
     }
 
     fn getFieldTag(self: Modifiers) Ast.Tag {
         if (self.is_public) {
-            return if (self.is_abstract) .PublicAbstractFieldDecl else .PublicFieldDecl;
+            return if (self.is_static) .PublicStaticFieldDecl else if (self.is_abstract) .PublicAbstractFieldDecl else .PublicFieldDecl;
         } else if (self.is_private) {
-            return if (self.is_abstract) .PrivateAbstractFieldDecl else .PrivateFieldDecl;
+            return if (self.is_static) .PrivateStaticFieldDecl else if (self.is_abstract) .PrivateAbstractFieldDecl else .PrivateFieldDecl;
         } else if (self.is_protected) {
-            return if (self.is_abstract) .ProtectedAbstractFieldDecl else .ProtectedFieldDecl;
+            return if (self.is_static) .ProtectedStaticFieldDecl else if (self.is_abstract) .ProtectedAbstractFieldDecl else .ProtectedFieldDecl;
         } else {
-            return if (self.is_abstract) .DefaultAbstractFieldDecl else .DefaultFieldDecl;
+            return if (self.is_static) .DefaultStaticFieldDecl else if (self.is_abstract) .DefaultAbstractFieldDecl else .DefaultFieldDecl;
         }
     }
 };
