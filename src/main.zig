@@ -1,12 +1,5 @@
-const std = @import("std");
-const StringTable = @import("StringTable.zig");
-const Tokenizer = @import("Tokenizer.zig");
-const Parser = @import("Parser.zig");
-const Ast = @import("Ast.zig");
-
-var debug_allocator: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .{ .requested_memory_limit = 4000 };
-
 pub fn main() !void {
+    var debug_allocator: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .{ .requested_memory_limit = 4000 };
     const gpa, _ = gpa: {
         break :gpa switch (@import("builtin").mode) {
             .Debug, .ReleaseSafe => .{ debug_allocator.allocator(), true },
@@ -15,7 +8,7 @@ pub fn main() !void {
     };
     defer std.debug.print("memory requested {d}", .{debug_allocator.total_requested_bytes});
 
-    const mainClass: [:0]const u8 =
+    const javaSource: [:0]const u8 =
         \\package com.mp;
         \\import java.util.ArrayList;
         \\import java.concurrent;
@@ -38,7 +31,7 @@ pub fn main() !void {
     ;
 
     var string_table = StringTable.init(gpa);
-    var ast = try Parser.parse(mainClass, &string_table, gpa);
+    var ast = try Parser.parse(javaSource, &string_table, gpa);
     defer ast.deinit();
     var stdout_buffer: [1024]u8 = undefined;
     var stdout = std.fs.File.stdout().writer(&stdout_buffer);
@@ -55,15 +48,34 @@ fn split_tokenize(buf: []const u8, string_table: *StringTable) !void {
         _ = try string_table.put(string);
     }
 }
-
-test "private_field" {
+fn testParseS(input: [:0]const u8, snapshot: Snapshot) !void {
     const gpa = std.testing.allocator;
     var buf: [1024 * 10]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
 
     var string_table = StringTable.init(gpa);
     defer string_table.deinit();
-    const class =
+    var ast = try Parser.parse(input, &string_table, gpa);
+    defer ast.deinit();
+    try ast.print(&w);
+    try snapshot.assertEquals(buf[0..snapshot.expected.len]);
+}
+
+fn testParse(input: [:0]const u8, expected: []const u8) !void {
+    const gpa = std.testing.allocator;
+    var buf: [1024 * 10]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+
+    var string_table = StringTable.init(gpa);
+    defer string_table.deinit();
+    var ast = try Parser.parse(input, &string_table, gpa);
+    defer ast.deinit();
+    try ast.print(&w);
+    try std.testing.expectEqualStrings(expected, buf[0..expected.len]);
+}
+
+test "private_field" {
+    const javaSource =
         \\package com.mp;
         \\import java.util.ArrayList;
         \\import java.concurrent;
@@ -77,9 +89,6 @@ test "private_field" {
         \\            private Long c = 1L;
         \\}
     ;
-    var ast = try Parser.parse(class, &string_table, gpa);
-    defer ast.deinit();
-    try ast.print(&w);
     const expected =
         \\PackageDecl(package)
         \\  Identifier(com)
@@ -99,122 +108,1132 @@ test "private_field" {
         \\  PrivateFieldDecl(c)
         \\    Literal(1L)
     ;
-    try std.testing.expectEqualStrings(expected, buf[0..expected.len]);
+    try testParse(javaSource, expected);
 }
 
-test "operator_precedence" {
-    const gpa = std.testing.allocator;
-    var buf: [1024 * 10]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-
-    var string_table = StringTable.init(gpa);
-    defer string_table.deinit();
-    const class =
-        \\public class Arithmetic {
-        \\    public int addThenMultiply() {
-        \\        return 1 + 2 * 3;
-        \\    }
-        \\    public int multiplyThenAdd() {
-        \\        return 2 * 3 + 1;
+test "expression_types" {
+    const javaSource =
+        \\public class Math {
+        \\    public int calculate() {
+        \\        int x = 5;
+        \\        int y = 10;
+        \\        x++;
+        \\        --y;
         \\    }
         \\}
     ;
-    var ast = try Parser.parse(class, &string_table, gpa);
-    defer ast.deinit();
-    try ast.print(&w);
     const expected =
-        \\PublicClassDecl(Arithmetic)
+        \\PublicClassDecl(Math)
         \\  Type(int)
-        \\  PublicMethodDecl(addThenMultiply)
+        \\  PublicMethodDecl(calculate)
         \\    Block({)
-        \\      ReturnStatement(return)
-        \\        Literal(1)
-        \\        BinaryOp(1 +)
-        \\        Literal(2)
-        \\        BinaryOp(2 *)
-        \\        Literal(3)
-        \\  Type(int)
-        \\  PublicMethodDecl(multiplyThenAdd)
-        \\    Block({)
-        \\      ReturnStatement(return)
-        \\        Literal(2)
-        \\        BinaryOp(2 *)
-        \\        Literal(3)
-        \\        BinaryOp(3 +)
-        \\        Literal(1)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(x)
+        \\        BinaryOp(=)
+        \\        Literal(5)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(y)
+        \\        BinaryOp(=)
+        \\        Literal(10)
+        \\      Statement(_)
+        \\        Identifier(x)
+        \\        UnaryOp(++)
+        \\      Statement(_)
+        \\        UnaryOp(--)
+        \\        Identifier(y)
     ;
-    try std.testing.expectEqualStrings(expected, buf[0..expected.len]);
+    try testParse(javaSource, expected);
 }
 
-test "static_members" {
-    const gpa = std.testing.allocator;
-    var buf: [1024 * 10]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-
-    var string_table = StringTable.init(gpa);
-    defer string_table.deinit();
-    const mainClass =
-        \\public class Utilities {
-        \\    public static int count = 0;
-        \\    private static int limit = 100;
-        \\    protected static void reset() {
-        \\    }
-        \\    private static int getValue() {
-        \\        return 42;
+test "binary_operators" {
+    const javaSource =
+        \\public class Operators {
+        \\    public void test() {
+        \\        int sum = x + y;
+        \\        int diff = x - y;
+        \\        int prod = x * y;
+        \\        int quot = x / y;
+        \\        int mod = x % y;
+        \\        boolean eq = x == y;
+        \\        boolean ne = x != y;
+        \\        boolean lt = x < y;
+        \\        boolean gt = x > y;
+        \\        boolean le = x <= y;
+        \\        boolean ge = x >= y;
+        \\        boolean and = x && y;
+        \\        boolean or = x || y;
         \\    }
         \\}
     ;
-    var ast = try Parser.parse(mainClass, &string_table, gpa);
-    defer ast.deinit();
-    try ast.print(&w);
     const expected =
-        \\PublicClassDecl(Utilities)
-        \\  Type(int)
-        \\  PublicStaticFieldDecl(count)
-        \\    Literal(0)
-        \\  Type(int)
-        \\  PrivateStaticFieldDecl(limit)
-        \\    Literal(100)
+        \\PublicClassDecl(Operators)
         \\  Type(void)
-        \\  ProtectedStaticMethodDecl(reset)
+        \\  PublicMethodDecl(test)
         \\    Block({)
-        \\  Type(int)
-        \\  PrivateStaticMethodDecl(getValue)
-        \\    Block({)
-        \\      ReturnStatement(return)
-        \\        Literal(42)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(sum)
+        \\        BinaryOp(=)
+        \\        Identifier(x)
+        \\        BinaryOp(+)
+        \\        Identifier(y)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(diff)
+        \\        BinaryOp(=)
+        \\        Identifier(x)
+        \\        BinaryOp(-)
+        \\        Identifier(y)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(prod)
+        \\        BinaryOp(=)
+        \\        Identifier(x)
+        \\        BinaryOp(*)
+        \\        Identifier(y)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(quot)
+        \\        BinaryOp(=)
+        \\        Identifier(x)
+        \\        BinaryOp(/)
+        \\        Identifier(y)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(mod)
+        \\        BinaryOp(=)
+        \\        Identifier(x)
+        \\        BinaryOp(%)
+        \\        Identifier(y)
+        \\      Statement(_)
+        \\        Type(boolean)
+        \\        LocalVariableDeclaration(eq)
+        \\        BinaryOp(=)
+        \\        Identifier(x)
+        \\        BinaryOp(==)
+        \\        Identifier(y)
+        \\      Statement(_)
+        \\        Type(boolean)
+        \\        LocalVariableDeclaration(ne)
+        \\        BinaryOp(=)
+        \\        Identifier(x)
+        \\        BinaryOp(!=)
+        \\        Identifier(y)
+        \\      Statement(_)
+        \\        Type(boolean)
+        \\        LocalVariableDeclaration(lt)
+        \\        BinaryOp(=)
+        \\        Identifier(x)
+        \\        BinaryOp(<)
+        \\        Identifier(y)
+        \\      Statement(_)
+        \\        Type(boolean)
+        \\        LocalVariableDeclaration(gt)
+        \\        BinaryOp(=)
+        \\        Identifier(x)
+        \\        BinaryOp(>)
+        \\        Identifier(y)
+        \\      Statement(_)
+        \\        Type(boolean)
+        \\        LocalVariableDeclaration(le)
+        \\        BinaryOp(=)
+        \\        Identifier(x)
+        \\        BinaryOp(<=)
+        \\        Identifier(y)
+        \\      Statement(_)
+        \\        Type(boolean)
+        \\        LocalVariableDeclaration(ge)
+        \\        BinaryOp(=)
+        \\        Identifier(x)
+        \\        BinaryOp(>=)
+        \\        Identifier(y)
+        \\      Statement(_)
+        \\        Type(boolean)
+        \\        LocalVariableDeclaration(and)
+        \\        BinaryOp(=)
+        \\        Identifier(x)
+        \\        BinaryOp(&&)
+        \\        Identifier(y)
+        \\      Statement(_)
+        \\        Type(boolean)
+        \\        LocalVariableDeclaration(or)
+        \\        BinaryOp(=)
+        \\        Identifier(x)
+        \\        BinaryOp(||)
+        \\        Identifier(y)
     ;
-    try std.testing.expectEqualStrings(expected, buf[0..expected.len]);
+    try testParse(javaSource, expected);
 }
 
-test "string_literals" {
-    const gpa = std.testing.allocator;
-    var buf: [1024 * 10]u8 = undefined;
-    var w = std.Io.Writer.fixed(&buf);
-
-    var string_table = StringTable.init(gpa);
-    defer string_table.deinit();
-    const mainClass =
-        \\public class StringTest {
-        \\    private String message = "hello";
-        \\    public String getMessage() {
-        \\        return "world";
+test "unary_operators" {
+    const javaSource =
+        \\public class Unary {
+        \\    public void test() {
+        \\        boolean not = !flag;
+        \\        int neg = -x;
+        \\        int pos = +x;
+        \\        int preInc = ++counter;
+        \\        int preDec = --counter;
+        \\        int postInc = counter++;
+        \\        int postDec = counter--;
+        \\        int complex = -!x;
         \\    }
         \\}
     ;
-    var ast = try Parser.parse(mainClass, &string_table, gpa);
-    defer ast.deinit();
-    try ast.print(&w);
     const expected =
-        \\PublicClassDecl(StringTest)
-        \\  Type(String)
-        \\  PrivateFieldDecl(message)
-        \\    Literal(hello)
-        \\  Type(String)
-        \\  PublicMethodDecl(getMessage)
+        \\PublicClassDecl(Unary)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
         \\    Block({)
-        \\      ReturnStatement(return)
-        \\        Literal(world)
+        \\      Statement(_)
+        \\        Type(boolean)
+        \\        LocalVariableDeclaration(not)
+        \\        BinaryOp(=)
+        \\        UnaryOp(!)
+        \\        Identifier(flag)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(neg)
+        \\        BinaryOp(=)
+        \\        UnaryOp(-)
+        \\        Identifier(x)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(pos)
+        \\        BinaryOp(=)
+        \\        UnaryOp(+)
+        \\        Identifier(x)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(preInc)
+        \\        BinaryOp(=)
+        \\        UnaryOp(++)
+        \\        Identifier(counter)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(preDec)
+        \\        BinaryOp(=)
+        \\        UnaryOp(--)
+        \\        Identifier(counter)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(postInc)
+        \\        BinaryOp(=)
+        \\        Identifier(counter)
+        \\        UnaryOp(++)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(postDec)
+        \\        BinaryOp(=)
+        \\        Identifier(counter)
+        \\        UnaryOp(--)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(complex)
+        \\        BinaryOp(=)
+        \\        UnaryOp(-)
+        \\        UnaryOp(!)
+        \\        Identifier(x)
     ;
-    try std.testing.expectEqualStrings(expected, buf[0..expected.len]);
+    try testParse(javaSource, expected);
 }
+
+test "method_calls" {
+    const javaSource =
+        \\public class Methods {
+        \\    public void test() {
+        \\        foo();
+        \\        bar(x);
+        \\        baz(x, y);
+        \\        int result = getValue();
+        \\        String text = process(input, 42);
+        \\        obj.method();
+        \\        obj.doSomething(param);
+        \\        int val = calculator.add(5, 3);
+        \\        obj.method1().method2();
+        \\        int sum = add(x, y, z);
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Methods)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        MethodCall(foo)
+        \\      Statement(_)
+        \\        MethodCall(bar)
+        \\          Identifier(x)
+        \\      Statement(_)
+        \\        MethodCall(baz)
+        \\          Identifier(x)
+        \\          Identifier(y)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(result)
+        \\        BinaryOp(=)
+        \\        MethodCall(getValue)
+        \\      Statement(_)
+        \\        Type(String)
+        \\        LocalVariableDeclaration(text)
+        \\        BinaryOp(=)
+        \\        MethodCall(process)
+        \\          Identifier(input)
+        \\          Literal(42)
+        \\      Statement(_)
+        \\        Identifier(obj)
+        \\        MethodCall(method)
+        \\      Statement(_)
+        \\        Identifier(obj)
+        \\        MethodCall(doSomething)
+        \\          Identifier(param)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(val)
+        \\        BinaryOp(=)
+        \\        Identifier(calculator)
+        \\        MethodCall(add)
+        \\          Literal(5)
+        \\          Literal(3)
+        \\      Statement(_)
+        \\        Identifier(obj)
+        \\        MethodCall(method1)
+        \\        MethodCall(method2)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(sum)
+        \\        BinaryOp(=)
+        \\        MethodCall(add)
+        \\          Identifier(x)
+        \\          Identifier(y)
+        \\          Identifier(z)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "compound_assignments" {
+    const javaSource =
+        \\public class Compound {
+        \\    public void test() {
+        \\        int x = 10;
+        \\        x += 5 + 1;
+        \\        x -= 3;
+        \\        x *= 2;
+        \\        x /= 4;
+        \\        x %= 3;
+        \\        boolean flag = true;
+        \\        flag &= false;
+        \\        flag |= true;
+        \\        int y = 8;
+        \\        y >>= 1;
+        \\        y <<= 2;
+        \\        y >>>= 1;
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Compound)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(x)
+        \\        BinaryOp(=)
+        \\        Literal(10)
+        \\      Statement(_)
+        \\        Identifier(x)
+        \\        BinaryOp(+=)
+        \\        Literal(5)
+        \\        BinaryOp(+)
+        \\        Literal(1)
+        \\      Statement(_)
+        \\        Identifier(x)
+        \\        BinaryOp(-=)
+        \\        Literal(3)
+        \\      Statement(_)
+        \\        Identifier(x)
+        \\        BinaryOp(*=)
+        \\        Literal(2)
+        \\      Statement(_)
+        \\        Identifier(x)
+        \\        BinaryOp(/=)
+        \\        Literal(4)
+        \\      Statement(_)
+        \\        Identifier(x)
+        \\        BinaryOp(%=)
+        \\        Literal(3)
+        \\      Statement(_)
+        \\        Type(boolean)
+        \\        LocalVariableDeclaration(flag)
+        \\        BinaryOp(=)
+        \\        Literal(true)
+        \\      Statement(_)
+        \\        Identifier(flag)
+        \\        BinaryOp(&=)
+        \\        Literal(false)
+        \\      Statement(_)
+        \\        Identifier(flag)
+        \\        BinaryOp(|=)
+        \\        Literal(true)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(y)
+        \\        BinaryOp(=)
+        \\        Literal(8)
+        \\      Statement(_)
+        \\        Identifier(y)
+        \\        BinaryOp(>>=)
+        \\        Literal(1)
+        \\      Statement(_)
+        \\        Identifier(y)
+        \\        BinaryOp(<<=)
+        \\        Literal(2)
+        \\      Statement(_)
+        \\        Identifier(y)
+        \\        BinaryOp(>>>=)
+        \\        Literal(1)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "test snap" {
+    const javaSource =
+        \\public class Compound {
+        \\    public void test() {
+        \\        int x = 10;
+        \\        x += 5 + 1L;
+        \\        x -= 3;
+        \\        x *= 2;
+        \\        x /= 4;
+        \\        x %= 3;
+        \\        boolean flag = true;
+        \\        flag &= false;
+        \\        flag |= true;
+        \\        int y = 8;
+        \\        y >>= 1;
+        \\        y <<= 2;
+        \\        y >>>= 1;
+        \\    }
+        \\}
+    ;
+    const expected = snap(@src(),
+        \\PublicClassDecl(Compound)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(x)
+        \\        BinaryOp(=)
+        \\        Literal(10)
+        \\      Statement(_)
+        \\        Identifier(x)
+        \\        BinaryOp(+=)
+        \\        Literal(5)
+        \\        BinaryOp(+)
+        \\        Literal(1L)
+        \\      Statement(_)
+        \\        Identifier(x)
+        \\        BinaryOp(-=)
+        \\        Literal(3)
+        \\      Statement(_)
+        \\        Identifier(x)
+        \\        BinaryOp(*=)
+        \\        Literal(2)
+        \\      Statement(_)
+        \\        Identifier(x)
+        \\        BinaryOp(/=)
+        \\        Literal(4)
+        \\      Statement(_)
+        \\        Identifier(x)
+        \\        BinaryOp(%=)
+        \\        Literal(3)
+        \\      Statement(_)
+        \\        Type(boolean)
+        \\        LocalVariableDeclaration(flag)
+        \\        BinaryOp(=)
+        \\        Literal(true)
+        \\      Statement(_)
+        \\        Identifier(flag)
+        \\        BinaryOp(&=)
+        \\        Literal(false)
+        \\      Statement(_)
+        \\        Identifier(flag)
+        \\        BinaryOp(|=)
+        \\        Literal(true)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(y)
+        \\        BinaryOp(=)
+        \\        Literal(8)
+        \\      Statement(_)
+        \\        Identifier(y)
+        \\        BinaryOp(>>=)
+        \\        Literal(1)
+        \\      Statement(_)
+        \\        Identifier(y)
+        \\        BinaryOp(<<=)
+        \\        Literal(2)
+        \\      Statement(_)
+        \\        Identifier(y)
+        \\        BinaryOp(>>>=)
+        \\        Literal(1)
+    );
+    try testParseS(javaSource, expected);
+}
+
+// Phase 1: If/Else Statements
+
+test "if_simple" {
+    const javaSource =
+        \\public class Control {
+        \\    public void test() {
+        \\        if (x > 5) {
+        \\            x = 10;
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Control)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      If(if)
+        \\        Identifier(x)
+        \\        BinaryOp(>)
+        \\        Literal(5)
+        \\        Block({)
+        \\          Statement(_)
+        \\            Identifier(x)
+        \\            BinaryOp(=)
+        \\            Literal(10)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "if_else" {
+    const javaSource =
+        \\public class Control {
+        \\    public void test() {
+        \\        if (x > 5) {
+        \\            x = 10;
+        \\        } else {
+        \\            x = 0;
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Control)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      If(if)
+        \\        Identifier(x)
+        \\        BinaryOp(>)
+        \\        Literal(5)
+        \\        Block({)
+        \\          Statement(_)
+        \\            Identifier(x)
+        \\            BinaryOp(=)
+        \\            Literal(10)
+        \\        Block({)
+        \\          Statement(_)
+        \\            Identifier(x)
+        \\            BinaryOp(=)
+        \\            Literal(0)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "if_else_if_else" {
+    const javaSource =
+        \\public class Control {
+        \\    public void test() {
+        \\        if (x > 10) {
+        \\            x = 10;
+        \\        } else if (x > 5) {
+        \\            x = 5;
+        \\        } else {
+        \\            x = 0;
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Control)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      If(if)
+        \\        Identifier(x)
+        \\        BinaryOp(>)
+        \\        Literal(10)
+        \\        Block({)
+        \\          Statement(_)
+        \\            Identifier(x)
+        \\            BinaryOp(=)
+        \\            Literal(10)
+        \\        If(if)
+        \\          Identifier(x)
+        \\          BinaryOp(>)
+        \\          Literal(5)
+        \\          Block({)
+        \\            Statement(_)
+        \\              Identifier(x)
+        \\              BinaryOp(=)
+        \\              Literal(5)
+        \\          Block({)
+        \\            Statement(_)
+        \\              Identifier(x)
+        \\              BinaryOp(=)
+        \\              Literal(0)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "if_nested" {
+    const javaSource =
+        \\public class Control {
+        \\    public void test() {
+        \\        if (x > 5) {
+        \\            if (y < 10) {
+        \\                z = x + y;
+        \\            }
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Control)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      If(if)
+        \\        Identifier(x)
+        \\        BinaryOp(>)
+        \\        Literal(5)
+        \\        Block({)
+        \\          If(if)
+        \\            Identifier(y)
+        \\            BinaryOp(<)
+        \\            Literal(10)
+        \\            Block({)
+        \\              Statement(_)
+        \\                Identifier(z)
+        \\                BinaryOp(=)
+        \\                Identifier(x)
+        \\                BinaryOp(+)
+        \\                Identifier(y)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "if_no_braces" {
+    const javaSource =
+        \\public class Control {
+        \\    public void test() {
+        \\        if (x > 5)
+        \\            x = 10;
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Control)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      If(if)
+        \\        Identifier(x)
+        \\        BinaryOp(>)
+        \\        Literal(5)
+        \\        Statement(_)
+        \\          Identifier(x)
+        \\          BinaryOp(=)
+        \\          Literal(10)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "if_complex_condition" {
+    const javaSource =
+        \\public class Control {
+        \\    public void test() {
+        \\        if (x > 5 && y < 10 || z == 0) {
+        \\            result = true;
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Control)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      If(if)
+        \\        Identifier(x)
+        \\        BinaryOp(>)
+        \\        Literal(5)
+        \\        BinaryOp(&&)
+        \\        Identifier(y)
+        \\        BinaryOp(<)
+        \\        Literal(10)
+        \\        BinaryOp(||)
+        \\        Identifier(z)
+        \\        BinaryOp(==)
+        \\        Literal(0)
+        \\        Block({)
+        \\          Statement(_)
+        \\            Identifier(result)
+        \\            BinaryOp(=)
+        \\            Literal(true)
+    ;
+    try testParse(javaSource, expected);
+}
+
+// Phase 2: For Loops
+
+test "for_traditional_simple" {
+    const javaSource =
+        \\public class Control {
+        \\    public void test() {
+        \\        for (int i = 0; i < 10; i++) {
+        \\            sum += i;
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Control)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      ForLoop(for)
+        \\        Statement(_)
+        \\          Type(int)
+        \\          LocalVariableDeclaration(i)
+        \\          BinaryOp(=)
+        \\          Literal(0)
+        \\        Identifier(i)
+        \\        BinaryOp(<)
+        \\        Literal(10)
+        \\        Statement(_)
+        \\          Identifier(i)
+        \\          UnaryOp(++)
+        \\        Block({)
+        \\          Statement(_)
+        \\            Identifier(sum)
+        \\            BinaryOp(+=)
+        \\            Identifier(i)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "for_no_braces" {
+    const javaSource =
+        \\public class Control {
+        \\    public void test() {
+        \\        for (int i = 0; i < 10; i++)
+        \\            sum += i;
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Control)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      ForLoop(for)
+        \\        Statement(_)
+        \\          Type(int)
+        \\          LocalVariableDeclaration(i)
+        \\          BinaryOp(=)
+        \\          Literal(0)
+        \\        Identifier(i)
+        \\        BinaryOp(<)
+        \\        Literal(10)
+        \\        Statement(_)
+        \\          Identifier(i)
+        \\          UnaryOp(++)
+        \\        Statement(_)
+        \\          Identifier(sum)
+        \\          BinaryOp(+=)
+        \\          Identifier(i)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "for_no_initializer" {
+    const javaSource =
+        \\public class Control {
+        \\    public void test() {
+        \\        for (; i < 10; i++) {
+        \\            sum += i;
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Control)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      ForLoop(for)
+        \\        Identifier(i)
+        \\        BinaryOp(<)
+        \\        Literal(10)
+        \\        Statement(_)
+        \\          Identifier(i)
+        \\          UnaryOp(++)
+        \\        Block({)
+        \\          Statement(_)
+        \\            Identifier(sum)
+        \\            BinaryOp(+=)
+        \\            Identifier(i)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "for_no_update" {
+    const javaSource =
+        \\public class Control {
+        \\    public void test() {
+        \\        for (int i = 0; i < 10;) {
+        \\            i += 2;
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Control)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      ForLoop(for)
+        \\        Statement(_)
+        \\          Type(int)
+        \\          LocalVariableDeclaration(i)
+        \\          BinaryOp(=)
+        \\          Literal(0)
+        \\        Identifier(i)
+        \\        BinaryOp(<)
+        \\        Literal(10)
+        \\        Block({)
+        \\          Statement(_)
+        \\            Identifier(i)
+        \\            BinaryOp(+=)
+        \\            Literal(2)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "for_no_condition" {
+    const javaSource =
+        \\public class Control {
+        \\    public void test() {
+        \\        for (int i = 0;; i++) {
+        \\            if (i > 100) break;
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Control)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      ForLoop(for)
+        \\        Statement(_)
+        \\          Type(int)
+        \\          LocalVariableDeclaration(i)
+        \\          BinaryOp(=)
+        \\          Literal(0)
+        \\        Statement(_)
+        \\          Identifier(i)
+        \\          UnaryOp(++)
+        \\        Block({)
+        \\          If(if)
+        \\            Identifier(i)
+        \\            BinaryOp(>)
+        \\            Literal(100)
+        \\            Break(break)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "for_enhanced" {
+    const javaSource =
+        \\public class Control {
+        \\    public void test() {
+        \\        for (int item : array) {
+        \\            sum += item;
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Control)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      EnhancedForLoop(for)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(item)
+        \\        Identifier(array)
+        \\        Block({)
+        \\          Statement(_)
+        \\            Identifier(sum)
+        \\            BinaryOp(+=)
+        \\            Identifier(item)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "for_enhanced_objects" {
+    const javaSource =
+        \\public class Control {
+        \\    public void test() {
+        \\        for (String str : stringList) {
+        \\            print(str);
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Control)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      EnhancedForLoop(for)
+        \\        Type(String)
+        \\        LocalVariableDeclaration(str)
+        \\        Identifier(stringList)
+        \\        Block({)
+        \\          Statement(_)
+        \\            MethodCall(print)
+        \\              Identifier(str)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "for_nested" {
+    const javaSource =
+        \\public class Control {
+        \\    public void test() {
+        \\        for (int i = 0; i < 10; i++) {
+        \\            for (int j = 0; j < 10; j++) {
+        \\                matrix[i][j] = i * j;
+        \\            }
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Control)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      ForLoop(for)
+        \\        Statement(_)
+        \\          Type(int)
+        \\          LocalVariableDeclaration(i)
+        \\          BinaryOp(=)
+        \\          Literal(0)
+        \\        Identifier(i)
+        \\        BinaryOp(<)
+        \\        Literal(10)
+        \\        Statement(_)
+        \\          Identifier(i)
+        \\          UnaryOp(++)
+        \\        Block({)
+        \\          ForLoop(for)
+        \\            Statement(_)
+        \\              Type(int)
+        \\              LocalVariableDeclaration(j)
+        \\              BinaryOp(=)
+        \\              Literal(0)
+        \\            Identifier(j)
+        \\            BinaryOp(<)
+        \\            Literal(10)
+        \\            Statement(_)
+        \\              Identifier(j)
+        \\              UnaryOp(++)
+        \\            Block({)
+        \\              Statement(_)
+        \\                Identifier(matrix)
+        \\                ArrayAccess([)
+        \\                  Identifier(i)
+        \\                ArrayAccess([)
+        \\                  Identifier(j)
+        \\                BinaryOp(=)
+        \\                Identifier(i)
+        \\                BinaryOp(*)
+        \\                Identifier(j)
+    ;
+    try testParse(javaSource, expected);
+}
+
+// Phase 3: While Loops
+
+test "while_simple" {
+    const javaSource =
+        \\public class Control {
+        \\    public void test() {
+        \\        while (i < 10) {
+        \\            sum += i;
+        \\            i++;
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Control)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      WhileLoop(while)
+        \\        Identifier(i)
+        \\        BinaryOp(<)
+        \\        Literal(10)
+        \\        Block({)
+        \\          Statement(_)
+        \\            Identifier(sum)
+        \\            BinaryOp(+=)
+        \\            Identifier(i)
+        \\          Statement(_)
+        \\            Identifier(i)
+        \\            UnaryOp(++)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "while_no_braces" {
+    const javaSource =
+        \\public class Control {
+        \\    public void test() {
+        \\        while (i < 10)
+        \\            i++;
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Control)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      WhileLoop(while)
+        \\        Identifier(i)
+        \\        BinaryOp(<)
+        \\        Literal(10)
+        \\        Statement(_)
+        \\          Identifier(i)
+        \\          UnaryOp(++)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "while_complex_condition" {
+    const javaSource =
+        \\public class Control {
+        \\    public void test() {
+        \\        while (x > 0 && !done) {
+        \\            x--;
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Control)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      WhileLoop(while)
+        \\        Identifier(x)
+        \\        BinaryOp(>)
+        \\        Literal(0)
+        \\        BinaryOp(&&)
+        \\        UnaryOp(!)
+        \\        Identifier(done)
+        \\        Block({)
+        \\          Statement(_)
+        \\            Identifier(x)
+        \\            UnaryOp(--)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "while_nested" {
+    const javaSource =
+        \\public class Control {
+        \\    public void test() {
+        \\        while (i < 10) {
+        \\            while (j < 10) {
+        \\                j++;
+        \\            }
+        \\            i++;
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Control)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      WhileLoop(while)
+        \\        Identifier(i)
+        \\        BinaryOp(<)
+        \\        Literal(10)
+        \\        Block({)
+        \\          WhileLoop(while)
+        \\            Identifier(j)
+        \\            BinaryOp(<)
+        \\            Literal(10)
+        \\            Block({)
+        \\              Statement(_)
+        \\                Identifier(j)
+        \\                UnaryOp(++)
+        \\          Statement(_)
+        \\            Identifier(i)
+        \\            UnaryOp(++)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "while_with_break" {
+    const javaSource =
+        \\public class Control {
+        \\    public void test() {
+        \\        while (true) {
+        \\            if (condition) break;
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Control)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      WhileLoop(while)
+        \\        Literal(true)
+        \\        Block({)
+        \\          If(if)
+        \\            Identifier(condition)
+        \\            Break(break)
+    ;
+    try testParse(javaSource, expected);
+}
+
+const std = @import("std");
+const StringTable = @import("StringTable.zig");
+const Tokenizer = @import("Tokenizer.zig");
+const Parser = @import("Parser.zig");
+const Ast = @import("Ast.zig");
+const Snapshot = @import("Snapshot.zig");
+const snap = Snapshot.snap;

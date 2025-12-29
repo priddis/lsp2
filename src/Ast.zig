@@ -74,29 +74,7 @@ pub fn getText(self: *Ast, node_index: NodeIndex) StringHandle {
     return self.nodes.items(.text)[@intFromEnum(node_index)];
 }
 pub fn getOffset(self: *Ast, node_index: NodeIndex) u32 {
-    return self.nodes.items(.text)[@intFromEnum(node_index)];
-}
-
-/// Add a new node to the AST
-/// Returns the index of the new node
-pub fn addNode(self: *Ast, tag: Tag, value: StringHandle, offset: u32) void {
-    self.nodes.append(
-        self.allocator,
-        .{
-            .tag = tag,
-            .text = value,
-            .offset = offset,
-        },
-    ) catch std.debug.panic("Ran out of memory. Cannot allocate any more nodes", .{});
-}
-
-/// Child Nodes in the AST are contiguous in the ast array after the parent.
-/// This method connects the parent and the last child node. It can then be assumed all nodes between the
-/// parent and last child are also descendants of the same parent.
-pub fn connectLastChildNode(self: *Ast, parent: NodeIndex, child: NodeIndex) void {
-    self.children_lengths.put(self.allocator, parent, @intFromEnum(child) - @intFromEnum(parent)) catch {
-        std.debug.panic("Out of memory, cannot add childnode", .{});
-    };
+    return self.nodes.items(.offset)[@intFromEnum(node_index)];
 }
 
 pub fn last(self: *Ast) NodeIndex {
@@ -184,32 +162,34 @@ pub const Tag = enum(u8) {
     InitializerBlock,
     StaticInitializerBlock,
 
-    // Statements
+    // One or more Statements
     Block,
-    ReturnStatement,
-    IfStatement,
+    Return,
+    If,
     ForLoop,
     EnhancedForLoop,
     WhileLoop,
     DoWhileLoop,
-    SwitchStatement,
+    Switch,
     CaseBlock,
     DefaultBlock,
-    TryStatement,
+    Try,
     CatchBlock,
     FinallyBlock,
-    ThrowStatement,
-    BreakStatement,
-    ContinueStatement,
-    AssertStatement,
-    SynchronizedStatement,
-    ExpressionStatement,
+    Throw,
+    Break,
+    Continue,
+    Assert,
+    Synchronized,
+    Expression, //Assignment = statement
 
-    // Expressions
+    Statement,
+    LocalVariableDeclaration,
     BinaryOp,
     UnaryOp,
     TernaryOp,
-    MethodCall,
+    MethodCall, // Call with a.thing() syntax
+    FunctionCall, //Static call or private method call without this.
     ConstructorCall,
     FieldAccess,
     ArrayAccess,
@@ -299,6 +279,7 @@ pub const Tag = enum(u8) {
     EnumConstant,
 };
 
-const std = @import("std");
 const StringTable = @import("StringTable.zig");
 const StringHandle = StringTable.StringHandle;
+const std = @import("std");
+const assert = std.debug.assert;

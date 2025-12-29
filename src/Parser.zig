@@ -8,11 +8,13 @@ const Ast = @import("Ast.zig");
 const NodeIndex = Ast.NodeIndex;
 
 const Parser = @This();
+const assert = std.debug.assert;
 
 gpa: std.mem.Allocator,
 tokens: TokenList,
 strings: *StringTable,
 ast: Ast,
+fuel: u16,
 
 pub fn parse(
     buf: [:0]const u8,
@@ -26,32 +28,50 @@ pub fn parse(
         .strings = string_table,
         .tokens = tokens,
         .ast = Ast.init(gpa, string_table),
+        .fuel = 255,
     };
-    parser.parseCompilationUnit();
+    parser.parseFile();
     return parser.ast;
 }
 
-fn peek(self: *Parser) ?Token {
+fn peek(self: *Parser) Token {
+    if (self.fuel == 0) {
+        const t = self.tokens.peek();
+        std.debug.panic("out of fuel. Stopped on token: {s}({s})\n", .{ @tagName(t.type), self.strings.toSlice(t.str) });
+    }
+    self.fuel -= 1;
     return self.tokens.peek();
 }
 
+fn peekRight(self: *Parser, n: usize) Token {
+    if (self.fuel == 0) {
+        const t = self.peek();
+        std.debug.panic("out of fuel {s}({s})\n", .{ @tagName(t.type), self.strings.toSlice(t.str) });
+    }
+    self.fuel -= 1;
+    return self.tokens.peekRight(n);
+}
+
 fn advance(self: *Parser) void {
+    self.fuel = 10000;
     self.tokens.advance();
 }
 
 fn matchToken(self: *Parser, token_type: Tokenizer.TokenType) bool {
-    if (self.peek()) |tok| {
-        return tok.type == token_type;
-    }
-    return false;
+    return self.peek().type == token_type;
 }
 
 fn expectToken(self: *Parser, token_type: Tokenizer.TokenType) void {
-    if (self.matchToken(token_type)) {
-        self.advance();
+    if (self.peek().type != token_type) {
+        reportError();
     }
+    self.advance();
+
     return;
 }
+
+// TODO
+fn reportError() void {}
 
 fn consumeToken(self: *Parser, token_type: Tokenizer.TokenType) ?Token {
     if (self.matchToken(token_type)) {
@@ -62,7 +82,36 @@ fn consumeToken(self: *Parser, token_type: Tokenizer.TokenType) ?Token {
     return null;
 }
 
-fn parseCompilationUnit(self: *Parser) void {
+pub fn addSibling(self: *Parser, tag: Ast.Tag, value: StringHandle, offset: u32) void {
+    self.ast.nodes.append(self.gpa, .{
+        .tag = tag,
+        .text = value,
+        .offset = offset,
+    }) catch std.debug.panic("Ran out of memory. Cannot allocate any more nodes\n", .{});
+}
+
+pub fn openParent(self: *Parser, tag: Ast.Tag, value: StringHandle, offset: u32) NodeIndex {
+    self.ast.nodes.append(self.gpa, .{
+        .tag = tag,
+        .text = value,
+        .offset = offset,
+    }) catch std.debug.panic("Ran out of memory. Cannot allocate any more nodes\n", .{});
+    return self.ast.last();
+}
+
+/// Child Nodes in the AST are contiguous in the ast array after the parent.
+/// This method connects the parent and the last child node. It can then be assumed all nodes between the
+/// parent and last child are also descendants of the same parent.
+pub fn closeParent(self: *Parser, parent: NodeIndex, child: NodeIndex) void {
+    assert(@intFromEnum(child) >= @intFromEnum(parent));
+    self.ast.children_lengths.put(
+        self.gpa,
+        parent,
+        @intFromEnum(child) - @intFromEnum(parent),
+    ) catch std.debug.panic("Out of memory, cannot close parent\n", .{});
+}
+
+fn parseFile(self: *Parser) void {
     // Package declaration (optional)
     self.parsePackageDecl();
 
@@ -72,22 +121,20 @@ fn parseCompilationUnit(self: *Parser) void {
     }
 
     // Type declarations (classes, interfaces, enums)
-    while (self.peek() != null) {
+    while (self.peek().type != .eof) {
         self.parseTypeDeclaration();
     }
 }
 
 fn parsePackageDecl(self: *Parser) void {
-    if (!self.matchToken(.package_keyword)) return;
+    if (self.consumeToken(.package_keyword)) |pkg_tok| {
+        const pkg_node = self.openParent(.PackageDecl, pkg_tok.str, @intCast(pkg_tok.offset));
 
-    const pkg_tok = self.consumeToken(.package_keyword).?;
-    self.ast.addNode(.PackageDecl, pkg_tok.str, @intCast(pkg_tok.offset));
-    const pkg_node = self.ast.last();
+        self.parseQualifiedName();
+        self.closeParent(pkg_node, self.ast.last());
 
-    self.parseQualifiedName();
-    self.ast.connectLastChildNode(pkg_node, self.ast.last());
-
-    self.expectToken(.semicolon);
+        self.expectToken(.semicolon);
+    }
 }
 
 //Returns true when
@@ -95,8 +142,7 @@ fn parseImportDecl(self: *Parser) void {
     if (!self.matchToken(.import_keyword)) return;
 
     const import_tok = self.consumeToken(.import_keyword).?;
-    self.ast.addNode(.ImportDecl, import_tok.str, @intCast(import_tok.offset));
-    const import_node = self.ast.last();
+    const import_node = self.openParent(.ImportDecl, import_tok.str, @intCast(import_tok.offset));
 
     // Optional static keyword (consumed but not stored separately)
     if (self.matchToken(.static_keyword)) {
@@ -104,7 +150,7 @@ fn parseImportDecl(self: *Parser) void {
     }
 
     self.parseQualifiedName();
-    self.ast.connectLastChildNode(import_node, self.ast.last());
+    self.closeParent(import_node, self.ast.last());
 
     self.expectToken(.semicolon);
 }
@@ -112,7 +158,8 @@ fn parseImportDecl(self: *Parser) void {
 fn parseTypeDeclaration(self: *Parser) void {
     const mods = self.collectModifiers();
 
-    const tok = self.peek() orelse return;
+    const tok = self.peek();
+    if (tok.type == .eof) return;
     switch (tok.type) {
         .class_keyword => self.parseClassDeclaration(mods),
         .interface_keyword => self.parseInterfaceDeclaration(mods),
@@ -126,30 +173,29 @@ fn parseClassDeclaration(self: *Parser, mods: Modifiers) void {
 
     const name_tok = self.consumeToken(.identifier) orelse return;
     const tag = mods.getClassTag();
-    self.ast.addNode(tag, name_tok.str, @intCast(name_tok.offset));
-    const class_node = self.ast.last();
+    const class_node = self.openParent(tag, name_tok.str, @intCast(name_tok.offset));
 
     // Optional: extends clause
     if (self.consumeToken(.extends_keyword) != null) {
-        _ = self.parseQualifiedName();
+        self.parseQualifiedName();
     }
 
     // Optional: implements clause
     if (self.consumeToken(.implements_keyword) != null) {
-        _ = self.parseQualifiedName();
+        self.parseQualifiedName();
         while (self.consumeToken(.comma) != null) {
-            _ = self.parseQualifiedName();
+            self.parseQualifiedName();
         }
     }
 
     self.parseClassBody();
-    self.ast.connectLastChildNode(class_node, self.ast.last());
+    self.closeParent(class_node, self.ast.last());
 }
 
 fn parseClassBody(self: *Parser) void {
     self.expectToken(.lcurly);
 
-    while (!self.matchToken(.rcurly) and self.peek() != null) {
+    while (!self.matchToken(.rcurly) and self.peek().type != .eof) {
         self.parseClassMember();
     }
 
@@ -160,7 +206,8 @@ fn parseClassMember(self: *Parser) void {
     const mods = self.collectModifiers();
 
     // Check for nested type declarations
-    if (self.peek()) |tok| {
+    const tok = self.peek();
+    if (tok.type != .eof) {
         switch (tok.type) {
             .class_keyword => return self.parseClassDeclaration(mods),
             .interface_keyword => return self.parseInterfaceDeclaration(mods),
@@ -181,8 +228,7 @@ fn parseClassMember(self: *Parser) void {
     // Method or constructor: has lparen
     if (self.matchToken(.lparen)) {
         const method_tag = mods.getMethodTag();
-        self.ast.addNode(method_tag, name_tok.str, @intCast(name_tok.offset));
-        const method_node = self.ast.last();
+        const method_node = self.openParent(method_tag, name_tok.str, @intCast(name_tok.offset));
 
         self.parseParameterList();
 
@@ -193,12 +239,11 @@ fn parseClassMember(self: *Parser) void {
             self.expectToken(.semicolon);
         }
 
-        self.ast.connectLastChildNode(method_node, self.ast.last());
+        self.closeParent(method_node, self.ast.last());
     } else {
         // Field declaration
         const field_tag = mods.getFieldTag();
-        self.ast.addNode(field_tag, name_tok.str, @intCast(name_tok.offset));
-        const field_node = self.ast.last();
+        const field_node = self.openParent(field_tag, name_tok.str, @intCast(name_tok.offset));
 
         // Optional initializer
         if (self.consumeToken(.equal) != null) {
@@ -206,7 +251,7 @@ fn parseClassMember(self: *Parser) void {
         }
 
         self.expectToken(.semicolon);
-        self.ast.connectLastChildNode(field_node, self.ast.last());
+        self.closeParent(field_node, self.ast.last());
     }
 }
 
@@ -215,7 +260,7 @@ fn parseParameterList(self: *Parser) void {
 
     var param_count: u32 = 0;
 
-    while (!self.matchToken(.rparen) and self.peek() != null) {
+    while (!self.matchToken(.rparen) and self.peek().type != .eof) {
         // Parse parameter type
         self.parseType();
         if (self.ast.getTag(self.ast.last()) != .Type) {
@@ -224,7 +269,7 @@ fn parseParameterList(self: *Parser) void {
 
         // Parse parameter name
         if (self.consumeToken(.identifier)) |param_tok| {
-            self.ast.addNode(.Parameter, param_tok.str, @intCast(param_tok.offset));
+            self.addSibling(.Parameter, param_tok.str, @intCast(param_tok.offset));
             param_count += 1;
         }
 
@@ -242,19 +287,19 @@ fn parseParameterList(self: *Parser) void {
 
 fn parseBlock(self: *Parser) void {
     const block_tok = self.consumeToken(.lcurly) orelse return;
-    self.ast.addNode(.Block, block_tok.str, @intCast(block_tok.offset));
-    const block_node = self.ast.last();
+    const block_node = self.openParent(.Block, block_tok.str, @intCast(block_tok.offset));
 
-    while (!self.matchToken(.rcurly) and self.peek() != null) {
+    while (!self.matchToken(.rcurly) and self.peek().type != .eof) {
         self.parseStatement();
     }
 
     self.expectToken(.rcurly);
-    self.ast.connectLastChildNode(block_node, self.ast.last());
+    self.closeParent(block_node, self.ast.last());
 }
 
 fn parseStatement(self: *Parser) void {
-    const tok = self.peek() orelse return;
+    const tok = self.peek();
+    if (tok.type == .eof) return;
 
     switch (tok.type) {
         .lcurly => self.parseBlock(),
@@ -265,56 +310,52 @@ fn parseStatement(self: *Parser) void {
         .switch_keyword => self.parseSwitchStatement(),
         .return_keyword => {
             const ret_tok = self.consumeToken(.return_keyword).?;
-            self.ast.addNode(.ReturnStatement, ret_tok.str, @intCast(ret_tok.offset));
-            const ret_node = self.ast.last();
+            const ret_node = self.openParent(.Return, ret_tok.str, @intCast(ret_tok.offset));
 
             if (!self.matchToken(.semicolon)) {
                 self.parseExpression();
             }
             self.expectToken(.semicolon);
 
-            self.ast.connectLastChildNode(ret_node, self.ast.last());
+            self.closeParent(ret_node, self.ast.last());
         },
         .try_keyword => self.parseTryStatement(),
         .throw_keyword => {
             const throw_tok = self.consumeToken(.throw_keyword).?;
-            self.ast.addNode(.ThrowStatement, throw_tok.str, @intCast(throw_tok.offset));
-            const throw_node = self.ast.last();
+            const throw_node = self.openParent(.Throw, throw_tok.str, @intCast(throw_tok.offset));
 
             self.parseExpression();
             self.expectToken(.semicolon);
 
-            self.ast.connectLastChildNode(throw_node, self.ast.last());
+            self.closeParent(throw_node, self.ast.last());
         },
         .break_keyword => {
             const break_tok = self.consumeToken(.break_keyword).?;
-            self.ast.addNode(.BreakStatement, break_tok.str, @intCast(break_tok.offset));
+            self.addSibling(.Break, break_tok.str, @intCast(break_tok.offset));
             self.expectToken(.semicolon);
         },
         .continue_keyword => {
             const cont_tok = self.consumeToken(.continue_keyword).?;
-            self.ast.addNode(.ContinueStatement, cont_tok.str, @intCast(cont_tok.offset));
+            self.addSibling(.Continue, cont_tok.str, @intCast(cont_tok.offset));
             self.expectToken(.semicolon);
         },
         .assert_keyword => {
             const assert_tok = self.consumeToken(.assert_keyword).?;
-            self.ast.addNode(.AssertStatement, assert_tok.str, @intCast(assert_tok.offset));
-            const assert_node = self.ast.last();
+            const assert_node = self.openParent(.Assert, assert_tok.str, @intCast(assert_tok.offset));
 
             self.parseExpression();
             self.expectToken(.semicolon);
 
-            self.ast.connectLastChildNode(assert_node, self.ast.last());
+            self.closeParent(assert_node, self.ast.last());
         },
         .synchronized_keyword => self.parseSynchronizedStatement(),
-        else => self.parseExpressionStatement(), //Local variable
+        else => self.parseAssignment(), //Local variable
     }
 }
 
 fn parseIfStatement(self: *Parser) void {
     const if_tok = self.consumeToken(.if_keyword).?;
-    self.ast.addNode(.IfStatement, if_tok.str, @intCast(if_tok.offset));
-    const if_node = self.ast.last();
+    const if_node = self.openParent(.If, if_tok.str, @intCast(if_tok.offset));
 
     self.expectToken(.lparen);
     self.parseExpression();
@@ -326,48 +367,141 @@ fn parseIfStatement(self: *Parser) void {
         self.parseStatement();
     }
 
-    self.ast.connectLastChildNode(if_node, self.ast.last());
+    self.closeParent(if_node, self.ast.last());
 }
 
 fn parseForStatement(self: *Parser) void {
     const for_tok = self.consumeToken(.for_keyword).?;
-    self.ast.addNode(.ForLoop, for_tok.str, @intCast(for_tok.offset));
-    const for_node = self.ast.last();
-
     self.expectToken(.lparen);
 
-    // TODO: Distinguish between regular for and enhanced for (for-each)
-    // For now, skip to closing paren
+    // Check if this is a traditional for or enhanced for (for-each)
+    // Enhanced for has: Type Identifier : Expression
+    // Traditional for has: (init); (cond); (update)
+    
+    // Save position to potentially backtrack
+    const checkpoint = self.tokens.index;
+    
+    // Try to detect enhanced for by looking ahead for a colon
+    var is_enhanced_for = false;
     var paren_depth: u32 = 1;
-    while (paren_depth > 0 and self.peek() != null) {
-        if (self.matchToken(.lparen)) paren_depth += 1;
-        if (self.matchToken(.rparen)) paren_depth -= 1;
-        if (paren_depth > 0) self.advance();
+    while (paren_depth > 0 and self.peek().type != .eof) {
+        if (self.matchToken(.lparen)) {
+            paren_depth += 1;
+        } else if (self.matchToken(.rparen)) {
+            paren_depth -= 1;
+            if (paren_depth == 0) break;
+        } else if (self.matchToken(.colon) and paren_depth == 1) {
+            is_enhanced_for = true;
+            break;
+        }
+        self.advance();
     }
-    self.expectToken(.rparen);
+    
+    // Reset to checkpoint
+    self.tokens.index = checkpoint;
+    self.fuel = 10000;
+    
+    if (is_enhanced_for) {
+        self.parseEnhancedForStatement(for_tok);
+    } else {
+        self.parseTraditionalForStatement(for_tok);
+    }
+}
 
+fn parseTraditionalForStatement(self: *Parser, for_tok: Token) void {
+    const for_node = self.openParent(.ForLoop, for_tok.str, @intCast(for_tok.offset));
+
+    // Parse initializer
+    if (!self.matchToken(.semicolon)) {
+        self.parseInitializer();
+    }
+    self.expectToken(.semicolon);
+
+    // Parse condition
+    if (!self.matchToken(.semicolon)) {
+        self.parseCondition();
+    }
+    self.expectToken(.semicolon);
+
+    // Parse update
+    if (!self.matchToken(.rparen)) {
+        self.parseUpdate();
+    }
+
+    self.expectToken(.rparen);
     self.parseStatement();
 
-    self.ast.connectLastChildNode(for_node, self.ast.last());
+    self.closeParent(for_node, self.ast.last());
+}
+
+fn parseEnhancedForStatement(self: *Parser, for_tok: Token) void {
+    const for_node = self.openParent(.EnhancedForLoop, for_tok.str, @intCast(for_tok.offset));
+
+    // Parse type
+    self.parseType();
+
+    // Parse variable name
+    const name_tok = self.consumeToken(.identifier).?;
+    self.addSibling(.LocalVariableDeclaration, name_tok.str, @intCast(name_tok.offset));
+
+    // Expect colon
+    self.expectToken(.colon);
+
+    // Parse iterable expression
+    self.parseExpression();
+
+    self.expectToken(.rparen);
+    self.parseStatement();
+
+    self.closeParent(for_node, self.ast.last());
+}
+
+fn parseInitializer(self: *Parser) void {
+    // Check if this is a variable declaration or expression
+    if (self.peek().isTypeOrIdentifier() and self.peekRight(1).isTypeOrIdentifier()) {
+        // Local variable declaration
+        const stmt_node = self.openParent(.Statement, .empty, @intCast(self.peek().offset));
+        self.parseType();
+        const name_tok = self.consumeToken(.identifier).?;
+        self.addSibling(.LocalVariableDeclaration, name_tok.str, @intCast(name_tok.offset));
+        
+        if (self.matchToken(.equal)) {
+            self.parseExpression();
+        }
+        self.closeParent(stmt_node, self.ast.last());
+    } else {
+        // Expression
+        const stmt_node = self.openParent(.Statement, .empty, @intCast(self.peek().offset));
+        self.parseExpression();
+        self.closeParent(stmt_node, self.ast.last());
+    }
+}
+
+fn parseCondition(self: *Parser) void {
+    self.parseExpression();
+}
+
+fn parseUpdate(self: *Parser) void {
+    const stmt_node = self.openParent(.Statement, .empty, @intCast(self.peek().offset));
+    self.parseExpression();
+    self.closeParent(stmt_node, self.ast.last());
 }
 
 fn parseWhileStatement(self: *Parser) void {
     const while_tok = self.consumeToken(.while_keyword).?;
-    self.ast.addNode(.WhileLoop, while_tok.str, @intCast(while_tok.offset));
-    const while_node = self.ast.last();
+    const while_node = self.openParent(.WhileLoop, while_tok.str, @intCast(while_tok.offset));
 
     self.expectToken(.lparen);
     self.parseExpression();
     self.expectToken(.rparen);
 
     self.parseStatement();
-    self.ast.connectLastChildNode(while_node, self.ast.last());
+    self.closeParent(while_node, self.ast.last());
 }
 
 fn parseDoWhileStatement(self: *Parser) void {
     const do_tok = self.consumeToken(.do_keyword).?;
-    self.ast.addNode(.DoWhileLoop, do_tok.str, @intCast(do_tok.offset));
-    const do_node = self.ast.last();
+    const do_node = self.openParent(.DoWhileLoop, do_tok.str, @intCast(do_tok.offset));
 
     self.parseStatement();
 
@@ -376,13 +510,12 @@ fn parseDoWhileStatement(self: *Parser) void {
     self.parseExpression();
     self.expectToken(.rparen);
     self.expectToken(.semicolon);
-    self.ast.connectLastChildNode(do_node, self.ast.last());
+    self.closeParent(do_node, self.ast.last());
 }
 
 fn parseSwitchStatement(self: *Parser) void {
     const switch_tok = self.consumeToken(.switch_keyword).?;
-    self.ast.addNode(.SwitchStatement, switch_tok.str, @intCast(switch_tok.offset));
-    const switch_node = self.ast.last();
+    const switch_node = self.openParent(.Switch, switch_tok.str, @intCast(switch_tok.offset));
 
     self.expectToken(.lparen);
     self.parseExpression();
@@ -390,75 +523,68 @@ fn parseSwitchStatement(self: *Parser) void {
 
     self.expectToken(.lcurly);
 
-    while (!self.matchToken(.rcurly) and self.peek() != null) {
+    while (!self.matchToken(.rcurly) and self.peek().type != .eof) {
         if (self.matchToken(.case_keyword)) {
             const case_tok = self.consumeToken(.case_keyword).?;
-            self.ast.addNode(.CaseBlock, case_tok.str, @intCast(case_tok.offset));
-            const case_node = self.ast.last();
+            const case_node = self.openParent(.CaseBlock, case_tok.str, @intCast(case_tok.offset));
 
             self.parseExpression();
             self.expectToken(.colon);
 
-            while (!self.matchToken(.case_keyword) and !self.matchToken(.default_keyword) and !self.matchToken(.rcurly) and self.peek() != null) {
+            while (!self.matchToken(.case_keyword) and !self.matchToken(.default_keyword) and !self.matchToken(.rcurly) and self.peek().type != .eof) {
                 self.parseStatement();
             }
 
-            self.ast.connectLastChildNode(case_node, self.ast.last());
+            self.closeParent(case_node, self.ast.last());
         } else if (self.matchToken(.default_keyword)) {
             const default_tok = self.consumeToken(.default_keyword).?;
-            self.ast.addNode(.DefaultBlock, default_tok.str, @intCast(default_tok.offset));
-            const default_node = self.ast.last();
+            const default_node = self.openParent(.DefaultBlock, default_tok.str, @intCast(default_tok.offset));
 
             self.expectToken(.colon);
-            while (!self.matchToken(.case_keyword) and !self.matchToken(.default_keyword) and !self.matchToken(.rcurly) and self.peek() != null) {
+            while (!self.matchToken(.case_keyword) and !self.matchToken(.default_keyword) and !self.matchToken(.rcurly) and self.peek().type != .eof) {
                 self.parseStatement();
             }
-            self.ast.connectLastChildNode(default_node, self.ast.last());
+            self.closeParent(default_node, self.ast.last());
         } else {
             self.advance();
         }
     }
 
     self.expectToken(.rcurly);
-    self.ast.connectLastChildNode(switch_node, self.ast.last());
+    self.closeParent(switch_node, self.ast.last());
 }
 
 fn parseTryStatement(self: *Parser) void {
     const try_tok = self.consumeToken(.try_keyword).?;
-    self.ast.addNode(.TryStatement, try_tok.str, @intCast(try_tok.offset));
-    const try_node = self.ast.last();
+    const try_node = self.openParent(.Try, try_tok.str, @intCast(try_tok.offset));
 
     self.parseBlock();
 
     while (self.matchToken(.catch_keyword)) {
         const catch_tok = self.consumeToken(.catch_keyword).?;
-        self.ast.addNode(.CatchBlock, catch_tok.str, @intCast(catch_tok.offset));
-        const catch_node = self.ast.last();
+        const catch_node = self.openParent(.CatchBlock, catch_tok.str, @intCast(catch_tok.offset));
 
         self.expectToken(.lparen);
-        _ = self.parseType();
+        self.parseType();
         self.expectToken(.identifier);
         self.expectToken(.rparen);
 
         self.parseBlock();
 
-        self.ast.connectLastChildNode(catch_node, self.ast.last());
+        self.closeParent(catch_node, self.ast.last());
     }
 
-    if (self.matchToken(.finally_keyword)) {
-        const finally_tok = self.consumeToken(.finally_keyword).?;
-        self.ast.addNode(.FinallyBlock, finally_tok.str, @intCast(finally_tok.offset));
-        const finally_node = self.ast.last();
+    if (self.consumeToken(.finally_keyword)) |finally_tok| {
+        const finally_node = self.openParent(.FinallyBlock, finally_tok.str, @intCast(finally_tok.offset));
         self.parseBlock();
-        self.ast.connectLastChildNode(finally_node, self.ast.last());
+        self.closeParent(finally_node, self.ast.last());
     }
-    self.ast.connectLastChildNode(try_node, self.ast.last());
+    self.closeParent(try_node, self.ast.last());
 }
 
 fn parseSynchronizedStatement(self: *Parser) void {
     const sync_tok = self.consumeToken(.synchronized_keyword).?;
-    self.ast.addNode(.SynchronizedStatement, sync_tok.str, @intCast(sync_tok.offset));
-    const sync_node = self.ast.last();
+    const sync_node = self.openParent(.Synchronized, sync_tok.str, @intCast(sync_tok.offset));
 
     self.expectToken(.lparen);
     self.parseExpression();
@@ -466,52 +592,50 @@ fn parseSynchronizedStatement(self: *Parser) void {
 
     self.parseBlock();
 
-    self.ast.connectLastChildNode(sync_node, self.ast.last());
+    self.closeParent(sync_node, self.ast.last());
 }
 
-fn parseExpressionStatement(self: *Parser) void {
+fn parseAssignment(self: *Parser) void {
     // Check if this looks like a local variable declaration
-    // (type followed by identifier)
-    if (self.isTypeKeyword() or self.matchToken(.identifier)) {
-        const saved_idx = self.tokens.index;
+    // (type followed by identifier, but NOT a function call like foo())
+    if (self.peek().isTypeOrIdentifier() and self.peekRight(1).isTypeOrIdentifier()) {
 
-        // to parse as type
-        _ = self.parseType();
+        // Open Statement node for the entire variable declaration
+        const expr_node = self.openParent(.Statement, .empty, @intCast(self.peek().offset));
 
-        if (self.matchToken(.identifier)) {
-            // This is a local variable declaration - skip it for now
-            // Just consume until semicolon
-            while (!self.matchToken(.semicolon) and self.peek() != null) {
-                self.advance();
-            }
-            self.expectToken(.semicolon);
-            return;
+        // Try to parse as type
+        self.parseType();
+
+        // This is a variable declaration
+        // Parse variable name
+        const name_tok = self.consumeToken(.identifier).?;
+        self.addSibling(.LocalVariableDeclaration, name_tok.str, @intCast(name_tok.offset));
+
+        // Optional initializer - parse the full expression (including assignment)
+        if (self.matchToken(.equal)) {
+            self.parseExpression();
         }
 
-        // Restore and parse as expression
-        self.tokens.index = saved_idx;
+        self.expectToken(.semicolon);
+        self.closeParent(expr_node, self.ast.last());
+        return;
     }
 
-    const start_idx = self.ast.nodes.len;
+    const expr_node = self.openParent(.Statement, .empty, @intCast(self.peek().offset));
     self.parseExpression();
-
-    if (start_idx < self.ast.nodes.len) {
-        self.ast.addNode(.ExpressionStatement, .{ .x = 0 }, 0);
-        const expr_node = self.ast.last();
-        self.ast.connectLastChildNode(expr_node, self.ast.last());
-    }
-
     self.expectToken(.semicolon);
+    self.closeParent(expr_node, self.ast.last());
 }
 
 fn parseExpression(self: *Parser) void {
     self.parseTernaryExpr();
 
     // Assignment operators
-    if (self.matchToken(.equal)) {
-        const op_tok = self.consumeToken(.equal).?;
-        self.ast.addNode(.BinaryOp, op_tok.str, @intCast(op_tok.offset));
-        self.parseExpression();
+    if (self.peek().isAssignment()) {
+        const op_tok = self.peek();
+        self.advance();
+        self.addSibling(.BinaryOp, op_tok.str, @intCast(op_tok.offset));
+        self.parseTernaryExpr();
     }
 }
 
@@ -520,7 +644,7 @@ fn parseTernaryExpr(self: *Parser) void {
 
     if (self.matchToken(.question)) {
         const op_tok = self.consumeToken(.question).?;
-        self.ast.addNode(.TernaryOp, op_tok.str, @intCast(op_tok.offset));
+        self.addSibling(.TernaryOp, op_tok.str, @intCast(op_tok.offset));
         self.parseExpression();
         self.expectToken(.colon);
         self.parseTernaryExpr();
@@ -532,7 +656,7 @@ fn parseOrExpr(self: *Parser) void {
 
     while (self.matchToken(.pipepipe)) {
         const op_tok = self.consumeToken(.pipepipe).?;
-        self.ast.addNode(.BinaryOp, op_tok.str, @intCast(op_tok.offset));
+        self.addSibling(.BinaryOp, op_tok.str, @intCast(op_tok.offset));
         self.parseAndExpr();
     }
 }
@@ -540,9 +664,8 @@ fn parseOrExpr(self: *Parser) void {
 fn parseAndExpr(self: *Parser) void {
     self.parseEqualityExpr();
 
-    while (self.matchToken(.ampersandampersand)) {
-        const op_tok = self.consumeToken(.ampersandampersand).?;
-        self.ast.addNode(.BinaryOp, op_tok.str, @intCast(op_tok.offset));
+    if (self.consumeToken(.ampersandampersand)) |op_token| {
+        self.addSibling(.BinaryOp, op_token.str, @intCast(op_token.offset));
         self.parseEqualityExpr();
     }
 }
@@ -550,10 +673,11 @@ fn parseAndExpr(self: *Parser) void {
 fn parseEqualityExpr(self: *Parser) void {
     self.parseRelationalExpr();
 
-    while (self.matchToken(.equalequal) or self.matchToken(.notequal)) {
-        const op_tok = self.peek().?;
+    const tok_type = self.peek().type;
+    if (tok_type == .equalequal or tok_type == .notequal) {
+        const op_tok = self.peek();
         self.advance();
-        self.ast.addNode(.BinaryOp, op_tok.str, @intCast(op_tok.offset));
+        self.addSibling(.BinaryOp, op_tok.str, @intCast(op_tok.offset));
         self.parseRelationalExpr();
     }
 }
@@ -561,17 +685,19 @@ fn parseEqualityExpr(self: *Parser) void {
 fn parseRelationalExpr(self: *Parser) void {
     self.parseAdditiveExpr();
 
-    while (self.matchToken(.lessthan) or self.matchToken(.greaterthan) or
-        self.matchToken(.lessthanorequal) or self.matchToken(.greaterthanorequal) or
-        self.matchToken(.instanceof_keyword))
-    {
-        const op_tok = self.peek().?;
+    while (true) {
+        const tok_type = self.peek().type;
+        if (tok_type != .lessthan and tok_type != .greaterthan and
+            tok_type != .lessthanorequal and tok_type != .greaterthanorequal and
+            tok_type != .instanceof_keyword) break;
+
+        const op_tok = self.peek();
         self.advance();
         if (op_tok.type == .instanceof_keyword) {
-            self.ast.addNode(.InstanceofExpression, op_tok.str, @intCast(op_tok.offset));
-            _ = self.parseType();
+            self.addSibling(.InstanceofExpression, op_tok.str, @intCast(op_tok.offset));
+            self.parseType();
         } else {
-            self.ast.addNode(.BinaryOp, op_tok.str, @intCast(op_tok.offset));
+            self.addSibling(.BinaryOp, op_tok.str, @intCast(op_tok.offset));
             self.parseAdditiveExpr();
         }
     }
@@ -580,10 +706,13 @@ fn parseRelationalExpr(self: *Parser) void {
 fn parseAdditiveExpr(self: *Parser) void {
     self.parseMultiplicativeExpr();
 
-    while (self.matchToken(.plus) or self.matchToken(.minus)) {
-        const op_tok = self.peek().?;
+    while (true) {
+        const tok_type = self.peek().type;
+        if (tok_type != .plus and tok_type != .minus) break;
+
+        const op_tok = self.peek();
         self.advance();
-        self.ast.addNode(.BinaryOp, op_tok.str, @intCast(op_tok.offset));
+        self.addSibling(.BinaryOp, op_tok.str, @intCast(op_tok.offset));
         self.parseMultiplicativeExpr();
     }
 }
@@ -591,40 +720,41 @@ fn parseAdditiveExpr(self: *Parser) void {
 fn parseMultiplicativeExpr(self: *Parser) void {
     self.parseUnaryExpr();
 
-    while (self.matchToken(.star) or self.matchToken(.slash) or self.matchToken(.percent)) {
-        const op_tok = self.peek().?;
+    while (true) {
+        const tok_type = self.peek().type;
+        if (tok_type != .star and tok_type != .slash and tok_type != .percent) break;
+
+        const op_tok = self.peek();
         self.advance();
-        self.ast.addNode(.BinaryOp, op_tok.str, @intCast(op_tok.offset));
+        self.addSibling(.BinaryOp, op_tok.str, @intCast(op_tok.offset));
         self.parseUnaryExpr();
     }
 }
 
 fn parseUnaryExpr(self: *Parser) void {
-    if (self.matchToken(.bang) or self.matchToken(.minus) or self.matchToken(.plus)) {
-        const op_tok = self.peek().?;
+    const tok_type = self.peek().type;
+    if (tok_type == .bang or tok_type == .minus or tok_type == .plus or
+        tok_type == .plusplus or tok_type == .minusminus)
+    {
+        const op_tok = self.peek();
         self.advance();
-        self.ast.addNode(.UnaryOp, op_tok.str, @intCast(op_tok.offset));
+        self.addSibling(.UnaryOp, op_tok.str, @intCast(op_tok.offset));
         self.parseUnaryExpr();
         return;
     }
 
-    // Cast expression: (Type) expr
     if (self.matchToken(.lparen)) {
-        const saved_idx = self.tokens.index;
         self.advance();
 
-        if (self.isTypeKeyword()) {
-            self.parseType();
-            const type_node = self.ast.last();
-            if (self.consumeToken(.rparen) != null and self.ast.getTag(type_node) == .Type) {
-                self.ast.addNode(.CastExpression, .{ .x = 0 }, 0);
-                self.parseUnaryExpr();
-                return;
-            }
+        // Cast expression: (Type) expr
+        if (self.peek().isTypeOrIdentifier() and self.peekRight(1).type == .rparen) {
+            const cast_type_token = self.peek();
+            self.addSibling(.CastExpression, cast_type_token.str, @intCast(cast_type_token.offset));
+            self.advance();
+            self.advance();
+            self.parseUnaryExpr();
+            return;
         }
-
-        // Not a cast, restore and parse as postfix
-        self.tokens.index = saved_idx;
     }
 
     self.parsePostfixExpr();
@@ -638,20 +768,28 @@ fn parsePostfixExpr(self: *Parser) void {
             self.advance();
             if (self.consumeToken(.identifier)) |ident| {
                 if (self.matchToken(.lparen)) {
-                    self.ast.addNode(.MethodCall, ident.str, @intCast(ident.offset));
+                    const method_node = self.openParent(.MethodCall, ident.str, @intCast(ident.offset));
                     self.parseArgumentList();
+                    self.closeParent(method_node, self.ast.last());
                 } else {
-                    self.ast.addNode(.FieldAccess, ident.str, @intCast(ident.offset));
+                    self.addSibling(.FieldAccess, ident.str, @intCast(ident.offset));
                 }
             }
         } else if (self.matchToken(.lbracket)) {
-            self.advance();
-            self.ast.addNode(.ArrayAccess, .{ .x = 0 }, 0);
+            const bracket_tok = self.consumeToken(.lbracket).?;
+            const access_node = self.openParent(.ArrayAccess, bracket_tok.str, @intCast(bracket_tok.offset));
             self.parseExpression();
             self.expectToken(.rbracket);
+            self.closeParent(access_node, self.ast.last());
         } else if (self.matchToken(.lparen)) {
             // Method call on previous expression
+            self.advance();
             self.parseArgumentList();
+        } else if (self.matchToken(.plusplus) or self.matchToken(.minusminus)) {
+            // Postfix ++ or --
+            const op_tok = self.peek();
+            self.advance();
+            self.addSibling(.UnaryOp, op_tok.str, @intCast(op_tok.offset));
         } else {
             break;
         }
@@ -659,51 +797,52 @@ fn parsePostfixExpr(self: *Parser) void {
 }
 
 fn parsePrimaryExpr(self: *Parser) void {
-    const tok = self.peek() orelse return;
+    const tok = self.peek();
+    if (tok.type == .eof) return;
 
     switch (tok.type) {
         .number, .number_long, .number_double => {
             self.advance();
-            self.ast.addNode(.Literal, tok.str, @intCast(tok.offset));
+            self.addSibling(.Literal, tok.str, @intCast(tok.offset));
         },
         .doublequote => {
             self.advance();
             if (self.matchToken(.string_literal)) {
-                const str_tok = self.peek().?;
-                self.ast.addNode(.Literal, str_tok.str, @intCast(str_tok.offset));
+                const str_tok = self.peek();
+                self.addSibling(.Literal, str_tok.str, @intCast(str_tok.offset));
                 self.advance();
             }
         },
         .singlequote => {
             self.advance();
             if (self.matchToken(.char_literal)) {
-                const char_tok = self.peek().?;
-                self.ast.addNode(.Literal, char_tok.str, @intCast(char_tok.offset));
+                const char_tok = self.peek();
+                self.addSibling(.Literal, char_tok.str, @intCast(char_tok.offset));
                 self.advance();
             }
         },
         .string_literal => {
-            self.ast.addNode(.Literal, tok.str, @intCast(tok.offset));
+            self.addSibling(.Literal, tok.str, @intCast(tok.offset));
             self.advance();
         },
         .char_literal => {
-            self.ast.addNode(.Literal, tok.str, @intCast(tok.offset));
+            self.addSibling(.Literal, tok.str, @intCast(tok.offset));
             self.advance();
         },
         .this_keyword => {
             self.advance();
-            self.ast.addNode(.ThisExpression, tok.str, @intCast(tok.offset));
+            self.addSibling(.ThisExpression, tok.str, @intCast(tok.offset));
         },
         .super_keyword => {
             self.advance();
-            self.ast.addNode(.SuperExpression, tok.str, @intCast(tok.offset));
+            self.addSibling(.SuperExpression, tok.str, @intCast(tok.offset));
         },
         .new_keyword => {
             self.advance();
-            self.ast.addNode(.NewExpression, tok.str, @intCast(tok.offset));
+            self.addSibling(.NewExpression, tok.str, @intCast(tok.offset));
 
             // Parse type
-            _ = self.parseType();
+            self.parseType();
 
             if (self.matchToken(.lparen)) {
                 // Constructor call: new Type(args)
@@ -721,14 +860,19 @@ fn parsePrimaryExpr(self: *Parser) void {
             self.parseExpression();
             self.expectToken(.rparen);
         },
+        .bool_literal_true, .bool_literal_false => {
+            self.advance();
+            self.addSibling(.Literal, tok.str, @intCast(tok.offset));
+        },
         .identifier => {
             self.advance();
             if (self.matchToken(.lparen)) {
-                // Method call
-                self.ast.addNode(.MethodCall, tok.str, @intCast(tok.offset));
+                // Function call
+                const method_node = self.openParent(.MethodCall, tok.str, @intCast(tok.offset));
                 self.parseArgumentList();
+                self.closeParent(method_node, self.ast.last());
             } else {
-                self.ast.addNode(.Identifier, tok.str, @intCast(tok.offset));
+                self.addSibling(.Identifier, tok.str, @intCast(tok.offset));
             }
         },
         else => {},
@@ -754,7 +898,7 @@ fn parseType(self: *Parser) void {
     var type_offset: u32 = 0;
 
     if (self.isTypeKeyword()) {
-        const tok = self.peek().?;
+        const tok = self.peek();
         type_str = tok.str;
         type_offset = @intCast(tok.offset);
         self.advance();
@@ -767,7 +911,7 @@ fn parseType(self: *Parser) void {
         // Handle qualified types like java.util.List
         while (self.matchToken(.dot)) {
             self.advance();
-            if (self.consumeToken(.identifier)) |_| {} else break;
+            self.expectToken(.identifier);
         }
     } else if (self.matchToken(.void_keyword)) {
         const tok = self.consumeToken(.void_keyword).?;
@@ -784,7 +928,7 @@ fn parseType(self: *Parser) void {
     }
 
     if (type_str) |str| {
-        self.ast.addNode(.Type, str, type_offset);
+        self.addSibling(.Type, str, type_offset);
     }
 }
 
@@ -793,19 +937,18 @@ fn parseInterfaceDeclaration(self: *Parser, mods: Modifiers) void {
 
     const name_tok = self.consumeToken(.identifier) orelse return;
     const tag = mods.getInterfaceTag();
-    self.ast.addNode(tag, name_tok.str, @intCast(name_tok.offset));
-    const iface_node = self.ast.last();
+    const iface_node = self.openParent(tag, name_tok.str, @intCast(name_tok.offset));
 
     // Optional: extends clause (interfaces can extend multiple interfaces)
     if (self.consumeToken(.extends_keyword) != null) {
-        _ = self.parseQualifiedName();
+        self.parseQualifiedName();
         while (self.consumeToken(.comma) != null) {
-            _ = self.parseQualifiedName();
+            self.parseQualifiedName();
         }
     }
 
     self.parseClassBody();
-    self.ast.connectLastChildNode(iface_node, self.ast.last());
+    self.closeParent(iface_node, self.ast.last());
 }
 
 fn parseEnumDeclaration(self: *Parser, mods: Modifiers) void {
@@ -813,14 +956,13 @@ fn parseEnumDeclaration(self: *Parser, mods: Modifiers) void {
 
     const name_tok = self.consumeToken(.identifier) orelse return;
     const tag = mods.getEnumTag();
-    self.ast.addNode(tag, name_tok.str, @intCast(name_tok.offset));
-    const enum_node = self.ast.last();
+    const enum_node = self.openParent(tag, name_tok.str, @intCast(name_tok.offset));
 
     // Optional: implements clause
     if (self.consumeToken(.implements_keyword) != null) {
-        _ = self.parseQualifiedName();
+        self.parseQualifiedName();
         while (self.consumeToken(.comma) != null) {
-            _ = self.parseQualifiedName();
+            self.parseQualifiedName();
         }
     }
 
@@ -829,20 +971,20 @@ fn parseEnumDeclaration(self: *Parser, mods: Modifiers) void {
     // Parse enum constants (comma-separated identifiers before any semicolon or method)
     while (self.matchToken(.identifier)) {
         const const_tok = self.consumeToken(.identifier).?;
-        self.ast.addNode(.EnumConstant, const_tok.str, @intCast(const_tok.offset));
+        self.addSibling(.EnumConstant, const_tok.str, @intCast(const_tok.offset));
 
         if (self.consumeToken(.comma) == null) break;
     }
 
     // Optional semicolon followed by class body members
     if (self.consumeToken(.semicolon) != null) {
-        while (!self.matchToken(.rcurly) and self.peek() != null) {
+        while (!self.matchToken(.rcurly) and self.peek().type != .eof) {
             self.parseClassMember();
         }
     }
     self.expectToken(.rcurly);
 
-    self.ast.connectLastChildNode(enum_node, self.ast.last());
+    self.closeParent(enum_node, self.ast.last());
 }
 
 const Modifiers = packed struct {
@@ -921,7 +1063,8 @@ const Modifiers = packed struct {
 
 fn collectModifiers(self: *Parser) Modifiers {
     var mods: Modifiers = .{};
-    while (self.peek()) |token| {
+    while (true) {
+        const token = self.peek();
         switch (token.type) {
             .public_keyword => mods.is_public = true,
             .private_keyword => mods.is_private = true,
@@ -942,33 +1085,31 @@ fn collectModifiers(self: *Parser) Modifiers {
 }
 
 fn isTypeKeyword(self: *Parser) bool {
-    if (self.peek()) |tok| {
-        return switch (tok.type) {
-            .int_keyword,
-            .long_keyword,
-            .float_keyword,
-            .double_keyword,
-            .boolean_keyword,
-            .byte_keyword,
-            .char_keyword,
-            .short_keyword,
-            => true,
-            else => false,
-        };
-    }
-    return false;
+    const tok = self.peek();
+    return switch (tok.type) {
+        .int_keyword,
+        .long_keyword,
+        .float_keyword,
+        .double_keyword,
+        .boolean_keyword,
+        .byte_keyword,
+        .char_keyword,
+        .short_keyword,
+        => true,
+        else => false,
+    };
 }
 
 fn parseQualifiedName(self: *Parser) void {
     const first = self.consumeToken(.identifier) orelse return;
-    self.ast.addNode(.Identifier, first.str, @intCast(first.offset));
+    self.addSibling(.Identifier, first.str, @intCast(first.offset));
 
     while (self.matchToken(.dot)) {
         self.advance();
         if (self.consumeToken(.identifier)) |ident| {
-            self.ast.addNode(.Identifier, ident.str, @intCast(ident.offset));
+            self.addSibling(.Identifier, ident.str, @intCast(ident.offset));
         } else if (self.consumeToken(.star)) |star| {
-            self.ast.addNode(.Identifier, star.str, @intCast(star.offset));
+            self.addSibling(.Identifier, star.str, @intCast(star.offset));
             break;
         } else {
             break;

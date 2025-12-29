@@ -41,10 +41,15 @@ pub const StringHandle = struct {
     pub fn equals(self: *const StringHandle, other: ?StringHandle) bool {
         return if (other) |o| self.x == o.x else false;
     }
+
+    pub const empty: StringHandle = .{ .x = 0 };
 };
 
 pub fn init(gpa: std.mem.Allocator) @This() {
-    return .{ .string_bytes = .{}, .string_table = .{}, .gpa = gpa };
+    var st: @This() = .{ .string_bytes = .{}, .string_table = .{}, .gpa = gpa };
+    const undefined_handle = st.put("_") catch std.debug.panic("No memory on startup!", .{});
+    std.debug.assert(undefined_handle.x == 0);
+    return st;
 }
 
 pub fn deinit(self: *@This()) void {

@@ -16,7 +16,30 @@ pub const Token = struct {
     offset: usize,
     length: usize,
 
-    const eof_token = .{ .type = .eof, .str = .{ .x = 0 }, .offset = 0, .length = 0 };
+    const eof_token: Token = .{ .type = .eof, .str = .{ .x = 0 }, .offset = 0, .length = 0 };
+
+    pub fn isTypeOrIdentifier(t: *const Token) bool {
+        return switch (t.type) {
+            .int_keyword,
+            .long_keyword,
+            .float_keyword,
+            .double_keyword,
+            .boolean_keyword,
+            .byte_keyword,
+            .char_keyword,
+            .short_keyword,
+            .identifier,
+            => true,
+            else => false,
+        };
+    }
+
+    pub fn isAssignment(t: *const Token) bool {
+        return switch (t.type) {
+            .equal, .plusequal, .minusequal, .starequal, .slashequal, .percentequal, .ampersandequal, .pipeequal, .caretequal, .lshiftequal, .rshiftequal, .urshiftequal => true,
+            else => false,
+        };
+    }
 };
 
 pub const TokenList = struct {
@@ -49,7 +72,7 @@ pub const TokenList = struct {
         return self.tokens.items[self.index - offset];
     }
 
-    pub fn peekRight(self: TokenList, offset: u8) ?Token {
+    pub fn peekRight(self: TokenList, offset: usize) Token {
         if (self.index + offset >= self.tokens.items.len) {
             return .eof_token;
         }
@@ -64,9 +87,30 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
     tokenize_loop: switch (State.start) {
         .start => switch (text[i]) {
             //Single char tokens (without quotes)
-            '(', ')', '{', '}', '[', ']', ';', ',', '.', ':', '?' => |c| {
+            '(', ')', '{', '}', '[', ']', ';', ',', '.' => |c| {
                 const str = try string_table.put(text[i .. i + 1]);
                 try tokens.append(gpa, .{ .str = str, .offset = i, .length = 1, .type = Constants.get(&.{c}) orelse std.debug.panic("unkown char {c} {d}", .{ c, c }) });
+                i += 1;
+                continue :tokenize_loop .start;
+            },
+            ':' => {
+                var token_len: usize = 1;
+                var token_str: []const u8 = undefined;
+
+                // Check for ::
+                if (i + 1 < text.len and text[i + 1] == ':') {
+                    token_len = 2;
+                }
+                token_str = text[i .. i + token_len];
+
+                const str = try string_table.put(token_str);
+                try tokens.append(gpa, .{ .str = str, .offset = i, .length = token_len - 1, .type = Constants.get(token_str).? });
+                i += token_len;
+                continue :tokenize_loop .start;
+            },
+            '?' => {
+                const str = try string_table.put("?");
+                try tokens.append(gpa, .{ .str = str, .offset = i, .length = 0, .type = Constants.get("?") orelse std.debug.panic("unknown char ?", .{}) });
                 i += 1;
                 continue :tokenize_loop .start;
             },
@@ -92,14 +136,77 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 i += 1;
                 continue :tokenize_loop .start;
             },
-            '+', '*', '/', '-', '=', '\\' => |c| {
-                next_token.type = Constants.get(&.{c}).?;
-                const token_str = text[next_token.offset .. i + 1];
+            '+', '*', '/', '-', '=', '\\', '!', '<', '>', '&', '|', '%' => {
+                var token_len: usize = 1;
+                var token_str: []const u8 = undefined;
+            
+                // Check for four-character operators first
+                if (i + 4 <= text.len) {
+                    const four_char = text[i .. i + 4];
+                    if (Constants.get(four_char) != null) {
+                        token_len = 4;
+                        token_str = four_char;
+                    } else if (i + 3 <= text.len) {
+                        const three_char = text[i .. i + 3];
+                        if (Constants.get(three_char) != null) {
+                            token_len = 3;
+                            token_str = three_char;
+                        } else if (i + 1 < text.len) {
+                            const two_char = text[i .. i + 2];
+                            if (Constants.get(two_char) != null) {
+                                token_len = 2;
+                                token_str = two_char;
+                            } else {
+                                token_str = text[i .. i + 1];
+                            }
+                        } else {
+                            token_str = text[i .. i + 1];
+                        }
+                    } else if (i + 1 < text.len) {
+                        const two_char = text[i .. i + 2];
+                        if (Constants.get(two_char) != null) {
+                            token_len = 2;
+                            token_str = two_char;
+                        } else {
+                            token_str = text[i .. i + 1];
+                        }
+                    } else {
+                        token_str = text[i .. i + 1];
+                    }
+                } else if (i + 3 <= text.len) {
+                    const three_char = text[i .. i + 3];
+                    if (Constants.get(three_char) != null) {
+                        token_len = 3;
+                        token_str = three_char;
+                    } else if (i + 1 < text.len) {
+                        const two_char = text[i .. i + 2];
+                        if (Constants.get(two_char) != null) {
+                            token_len = 2;
+                            token_str = two_char;
+                        } else {
+                            token_str = text[i .. i + 1];
+                        }
+                    } else {
+                        token_str = text[i .. i + 1];
+                    }
+                } else if (i + 1 < text.len) {
+                    const two_char = text[i .. i + 2];
+                    if (Constants.get(two_char) != null) {
+                        token_len = 2;
+                        token_str = two_char;
+                    } else {
+                        token_str = text[i .. i + 1];
+                    }
+                } else {
+                    token_str = text[i .. i + 1];
+                }
+
+                next_token.type = Constants.get(token_str).?;
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset;
+                next_token.length = token_len - 1;
                 try tokens.append(gpa, next_token);
-                i += 1;
+                i += token_len;
                 continue :tokenize_loop .start;
             },
             0 => break :tokenize_loop,
@@ -142,7 +249,7 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
             },
         },
         .identifier => switch (text[i]) {
-            'a'...'z', 'A'...'Z', '0'...'9' => {
+            'a'...'z', 'A'...'Z', '0'...'9', '_' => {
                 i += 1;
                 continue :tokenize_loop .identifier;
             },
@@ -207,6 +314,7 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
     return .{ .tokens = tokens, .index = 0 };
 }
 
+//TokenTypes are lowercase to distinguish from Ast.Tag
 pub const TokenType = enum {
     eof,
     identifier,
@@ -269,7 +377,9 @@ pub const TokenType = enum {
     while_keyword,
     var_keyword,
     void_keyword,
-
+    bool_literal_true,
+    bool_literal_false,
+    
     //Symbols
     lparen,
     rparen,
@@ -289,6 +399,8 @@ pub const TokenType = enum {
     plus,
     minus,
     comma,
+    plusplus,
+    minusminus,
 
     greaterthan,
     greaterthanorequal,
@@ -298,10 +410,27 @@ pub const TokenType = enum {
     equal,
     equalequal,
     notequal,
+    plusequal,
+    minusequal,
+    starequal,
+    slashequal,
+    percentequal,
     ampersand,
     ampersandampersand,
+    ampersandequal,
     pipe,
     pipepipe,
+    pipeequal,
+    caret,
+    caretequal,
+    arrow,
+    doublecolon,
+    lshift,
+    lshiftequal,
+    rshift,
+    rshiftequal,
+    urshift,
+    urshiftequal,
 
     semicolon,
     colon,
@@ -377,14 +506,43 @@ const Constants = std.StaticStringMap(TokenType).initComptime(.{
     .{ "while", .while_keyword },
     .{ "var", .var_keyword },
     .{ "void", .void_keyword },
+    .{ "true", .bool_literal_true },
+    .{ "false", .bool_literal_false },
     .{ "+", .plus },
     .{ "-", .minus },
     .{ "/", .slash },
     .{ "*", .star },
+    .{ "%", .percent },
     .{ "=", .equal },
     .{ "\\", .backslash },
     .{ "?", .question },
-});
+    .{ "!", .bang },
+    .{ "<", .lessthan },
+    .{ ">", .greaterthan },
+    .{ "&", .ampersand },
+    .{ "|", .pipe },
+    .{ "==", .equalequal },
+    .{ "!=", .notequal },
+    .{ "<=", .lessthanorequal },
+    .{ ">=", .greaterthanorequal },
+    .{ "&&", .ampersandampersand },
+    .{ "||", .pipepipe },
+    .{ "->", .arrow },
+    .{ "::", .doublecolon },
+    .{ "++", .plusplus },
+    .{ "--", .minusminus },
+    .{ "+=", .plusequal },
+    .{ "-=", .minusequal },
+    .{ "*=", .starequal },
+    .{ "/=", .slashequal },
+    .{ "%=", .percentequal },
+    .{ "&=", .ampersandequal },
+    .{ "|=", .pipeequal },
+    .{ "^=", .caretequal },
+    .{ "<<=", .lshiftequal },
+    .{ ">>=", .rshiftequal },
+    .{ ">>>=", .urshiftequal },
+    });
 
 pub fn extract(gpa: std.mem.Allocator, T: type, items: []T, comptime field_name: []const u8) ![]@FieldType(T, field_name) {
     const result = try gpa.alloc(@FieldType(T, field_name), items.len);

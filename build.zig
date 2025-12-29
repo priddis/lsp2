@@ -26,8 +26,11 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the app");
     run_step.dependOn(&run_cmd.step);
 
+    const test_filters = b.option([]const []const u8, "test-filter", "Skip tests that do not match any filter") orelse &[0][]const u8{};
+
     const exe_unit_tests = b.addTest(.{
         .root_module = exe_mod,
+        .filters = test_filters,
     });
 
     const run_exe_unit_tests = b.addRunArtifact(exe_unit_tests);
@@ -39,9 +42,11 @@ pub fn build(b: *std.Build) void {
     const check = b.step("check", "Check compilation");
     check.dependOn(&exe_check.step);
 
-    // Similar to creating the run step earlier, this exposes a `test` step to
-    // the `zig build --help` menu, providing a way for the user to request
-    // running the unit tests.
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_exe_unit_tests.step);
+
+    const run_snapshot = b.addRunArtifact(exe_unit_tests);
+    run_snapshot.setEnvironmentVariable("SnapshotUpdate", "true");
+    const snap_step = b.step("snap", "Snapshot expected test");
+    snap_step.dependOn(&run_snapshot.step);
 }
