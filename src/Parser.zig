@@ -668,27 +668,27 @@ fn parsePrimaryExpr(self: *Parser) void {
         },
         .doublequote => {
             self.advance();
-            // Skip string contents until closing quote
-            while (self.peek()) |t| {
-                if (t.type == .doublequote) {
-                    self.advance();
-                    break;
-                }
+            if (self.matchToken(.string_literal)) {
+                const str_tok = self.peek().?;
+                self.ast.addNode(.Literal, str_tok.str, @intCast(str_tok.offset));
                 self.advance();
             }
-            self.ast.addNode(.Literal, tok.str, @intCast(tok.offset));
         },
         .singlequote => {
             self.advance();
-            // Skip char contents until closing quote
-            while (self.peek()) |t| {
-                if (t.type == .singlequote) {
-                    self.advance();
-                    break;
-                }
+            if (self.matchToken(.char_literal)) {
+                const char_tok = self.peek().?;
+                self.ast.addNode(.Literal, char_tok.str, @intCast(char_tok.offset));
                 self.advance();
             }
+        },
+        .string_literal => {
             self.ast.addNode(.Literal, tok.str, @intCast(tok.offset));
+            self.advance();
+        },
+        .char_literal => {
+            self.ast.addNode(.Literal, tok.str, @intCast(tok.offset));
+            self.advance();
         },
         .this_keyword => {
             self.advance();

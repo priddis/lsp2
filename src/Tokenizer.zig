@@ -6,6 +6,8 @@ const State = enum {
     start,
     numeric,
     identifier,
+    string_double,
+    string_single,
 };
 
 pub const Token = struct {
@@ -13,16 +15,18 @@ pub const Token = struct {
     type: TokenType,
     offset: usize,
     length: usize,
+
+    const eof_token = .{ .type = .eof, .str = .{ .x = 0 }, .offset = 0, .length = 0 };
 };
 
 pub const TokenList = struct {
     tokens: std.ArrayListUnmanaged(Token),
     index: usize,
 
-    pub fn next(self: *TokenList) ?Token {
+    pub fn next(self: *TokenList) Token {
         defer self.index += 1;
         if (self.index >= self.tokens.items.len) {
-            return null;
+            return .eof_token;
         }
         return self.tokens.items[self.index];
     }
@@ -31,23 +35,23 @@ pub const TokenList = struct {
         self.index += 1;
     }
 
-    pub fn peek(self: TokenList) ?Token {
+    pub fn peek(self: TokenList) Token {
         if (self.index >= self.tokens.items.len) {
-            return null;
+            return .eof_token;
         }
         return self.tokens.items[self.index];
     }
 
-    pub fn peekLeft(self: TokenList, offset: u8) ?Token {
+    pub fn peekLeft(self: TokenList, offset: u8) Token {
         if (offset > self.index or self.index - offset >= self.tokens.items.len) {
-            return null;
+            return .eof_token;
         }
         return self.tokens.items[self.index - offset];
     }
 
     pub fn peekRight(self: TokenList, offset: u8) ?Token {
         if (self.index + offset >= self.tokens.items.len) {
-            return null;
+            return .eof_token;
         }
         return self.tokens.items[self.index + offset];
     }
@@ -59,12 +63,22 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
     var next_token: Token = undefined;
     tokenize_loop: switch (State.start) {
         .start => switch (text[i]) {
-            //Single char tokens
-            '(', ')', '{', '}', '[', ']', ';', ',', '"', '\'', '.', ':', '?' => |c| {
+            //Single char tokens (without quotes)
+            '(', ')', '{', '}', '[', ']', ';', ',', '.', ':', '?' => |c| {
                 const str = try string_table.put(text[i .. i + 1]);
                 try tokens.append(gpa, .{ .str = str, .offset = i, .length = 1, .type = Constants.get(&.{c}) orelse std.debug.panic("unkown char {c} {d}", .{ c, c }) });
                 i += 1;
                 continue :tokenize_loop .start;
+            },
+            '"' => {
+                next_token = .{ .offset = i + 1, .length = undefined, .type = .doublequote, .str = undefined };
+                i += 1;
+                continue :tokenize_loop .string_double;
+            },
+            '\'' => {
+                next_token = .{ .offset = i + 1, .length = undefined, .type = .singlequote, .str = undefined };
+                i += 1;
+                continue :tokenize_loop .string_single;
             },
             'a'...'z', 'A'...'Z' => {
                 next_token = .{ .offset = i, .length = undefined, .type = .identifier, .str = undefined };
@@ -151,16 +165,57 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 continue :tokenize_loop .start;
             },
         },
+        .string_double => switch (text[i]) {
+            '"' => {
+                const token_str = text[next_token.offset..i];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.type = .string_literal;
+                next_token.length = i - next_token.offset;
+                try tokens.append(gpa, next_token);
+                i += 1;
+                continue :tokenize_loop .start;
+            },
+            0 => {
+                std.debug.panic("Unterminated string literal", .{});
+            },
+            else => {
+                i += 1;
+                continue :tokenize_loop .string_double;
+            },
+        },
+        .string_single => switch (text[i]) {
+            '\'' => {
+                const token_str = text[next_token.offset..i];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.type = .char_literal;
+                next_token.length = i - next_token.offset;
+                try tokens.append(gpa, next_token);
+                i += 1;
+                continue :tokenize_loop .start;
+            },
+            0 => {
+                std.debug.panic("Unterminated char literal", .{});
+            },
+            else => {
+                i += 1;
+                continue :tokenize_loop .string_single;
+            },
+        },
     }
     return .{ .tokens = tokens, .index = 0 };
 }
 
 pub const TokenType = enum {
+    eof,
     identifier,
     annotation,
     number,
     number_double,
     number_long,
+    string_literal,
+    char_literal,
 
     //Keywords
     abstract_keyword,

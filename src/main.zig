@@ -209,12 +209,12 @@ test "string_literals" {
         \\PublicClassDecl(StringTest)
         \\  Type(String)
         \\  PrivateFieldDecl(message)
-        \\    Literal(")
+        \\    Literal(hello)
         \\  Type(String)
         \\  PublicMethodDecl(getMessage)
         \\    Block({)
         \\      ReturnStatement(return)
-        \\        Literal(")
+        \\        Literal(world)
     ;
     try std.testing.expectEqualStrings(expected, buf[0..expected.len]);
 }
