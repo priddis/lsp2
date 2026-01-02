@@ -69,9 +69,9 @@
 - ✅ Object creation (new keyword)
 
 ### Method Features
-- ❌ Non-void return types for methods
-- ❌ Method overloading
-- ❌ Static methods
+- ✅ Non-void return types for methods
+- ✅ Method overloading
+- ✅ Static methods
 - ❌ Abstract methods
 - ❌ Final methods
 - ❌ Synchronized methods
@@ -113,17 +113,17 @@
 - ❌ Annotations (`@Override`, etc.)
 - ❌ Enums
 - ❌ Interfaces
-- ❌ Assert statements
-- ❌ Synchronized blocks
-- ❌ Throw statements
-- ❌ This/super references
+- ✅ Assert statements
+- ✅ Synchronized blocks
+- ✅ Throw statements
+- ✅ This/super references
 
 ## Test Statistics
 
 - **Total Tests**: 55 (as of Phase 8)
 - **Passing**: 55
 - **Failing**: 0
-- **Coverage**: Core language fundamentals, basic OOP, control flow, return statements, constructors, try-catch-finally, do-while, object creation, instanceof, ternary operator
+- **Coverage**: Core language fundamentals, basic OOP, control flow, return statements, constructors, try-catch-finally, do-while, object creation, instanceof, ternary operator, throw, assert, synchronized, this/super references, static methods, method overloading, enhanced for-each loops
 
 ## Next Steps for Implementation
 

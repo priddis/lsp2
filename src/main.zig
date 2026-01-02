@@ -2081,19 +2081,274 @@ test "ternary_operator" {
     try testParse(javaSource, expected);
 }
 
-// Phase 8: All high-priority features implemented!
+test "throw_statement" {
+    const javaSource =
+        \\public class ThrowTest {
+        \\    public void test() {
+        \\        throw new IllegalArgumentException("Invalid");
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(ThrowTest)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Throw(throw)
+        \\        NewExpression(new)
+        \\          Type(IllegalArgumentException)
+        \\          Literal(Invalid)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "assert_statement" {
+    const javaSource =
+        \\public class AssertTest {
+        \\    public void test() {
+        \\        int x = 5;
+        \\        assert x > 0;
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(AssertTest)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(x)
+        \\        BinaryOp(=)
+        \\        Literal(5)
+        \\      Assert(assert)
+        \\        Identifier(x)
+        \\        BinaryOp(>)
+        \\        Literal(0)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "synchronized_block" {
+    const javaSource =
+        \\public class SyncTest {
+        \\    public void test() {
+        \\        Object lock = new Object();
+        \\        synchronized(lock) {
+        \\            System.out.println("protected");
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(SyncTest)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(Object)
+        \\        LocalVariableDeclaration(lock)
+        \\        BinaryOp(=)
+        \\        NewExpression(new)
+        \\          Type(Object)
+        \\      Synchronized(synchronized)
+        \\        Identifier(lock)
+        \\        Block({)
+        \\          Statement(_)
+        \\            Identifier(System)
+        \\            FieldAccess(out)
+        \\            MethodCall(println)
+        \\              Literal(protected)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "this_reference" {
+    const javaSource =
+        \\public class ThisTest {
+        \\    private int value;
+        \\    public void setValue(int value) {
+        \\        this.value = value;
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(ThisTest)
+        \\  Type(int)
+        \\  PrivateFieldDecl(value)
+        \\  Type(void)
+        \\  PublicMethodDecl(setValue)
+        \\    Type(int)
+        \\    Parameter(value)
+        \\    Block({)
+        \\      Statement(_)
+        \\        ThisExpression(this)
+        \\        FieldAccess(value)
+        \\        BinaryOp(=)
+        \\        Identifier(value)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "super_reference" {
+    const javaSource =
+        \\public class Child {
+        \\    public void test() {
+        \\        super.method();
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Child)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        SuperExpression(super)
+        \\        MethodCall(method)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "static_method" {
+    const javaSource =
+        \\public class StaticTest {
+        \\    public static void main(String[] args) {
+        \\        System.out.println("Hello");
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(StaticTest)
+        \\  Type(void)
+        \\  PublicStaticMethodDecl(main)
+        \\    Type(String)
+        \\    Parameter(args)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Identifier(System)
+        \\        FieldAccess(out)
+        \\        MethodCall(println)
+        \\          Literal(Hello)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "method_overloading" {
+    const javaSource =
+        \\public class OverloadTest {
+        \\    public void add(int a, int b) {
+        \\    }
+        \\    public void add(String a, String b) {
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(OverloadTest)
+        \\  Type(void)
+        \\  PublicMethodDecl(add)
+        \\    Type(int)
+        \\    Parameter(a)
+        \\    Type(int)
+        \\    Parameter(b)
+        \\    Block({)
+        \\  Type(void)
+        \\  PublicMethodDecl(add)
+        \\    Type(String)
+        \\    Parameter(a)
+        \\    Type(String)
+        \\    Parameter(b)
+        \\    Block({)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "enhanced_for_loop" {
+    const javaSource =
+        \\public class EnhancedForTest {
+        \\    public void test(int[] numbers) {
+        \\        for (int num : numbers) {
+        \\            System.out.println(num);
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(EnhancedForTest)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Type(int)
+        \\    Parameter(numbers)
+        \\    Block({)
+        \\      EnhancedForLoop(for)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(num)
+        \\        Identifier(numbers)
+        \\        Block({)
+        \\          Statement(_)
+        \\            Identifier(System)
+        \\            FieldAccess(out)
+        \\            MethodCall(println)
+        \\              Identifier(num)
+    ;
+    try testParse(javaSource, expected);
+}
+
+// Phase 8: Comprehensive Java Language Support
 //
-// The parser now handles the following features:
-// - Method declarations (void and non-void return)
-// - Return statements
+// Test Coverage: 55 tests (46 from prior phases + 9 from Phase 8)
+//
+// The parser implements the following:
+// 
+// Class & Method Features:
+// - Class declarations (public)
+// - Method declarations (void and non-void return types)
 // - Constructor declarations
+// - Static methods
+// - Method overloading
+// - Field declarations (private, public)
+// - Field initialization
+//
+// Control Flow:
+// - If/else-if/else statements
+// - For loops (traditional and enhanced for-each)
+// - While and do-while loops
+// - Switch statements with case/default blocks
+// - Break and continue statements
 // - Try-catch-finally blocks
-// - Do-while loops
+// - Throw statements
+// - Assert statements
+// - Synchronized blocks
+//
+// Expressions & Operators:
+// - Binary operators: +, -, *, /, %, ==, !=, <, >, <=, >=, &&, ||
+// - Unary operators: ++, --, -, ~
+// - Assignment operators: =, +=, -=, *=, /=, %=
+// - Ternary operator: ? :
+// - instanceof operator
+// - Object field/method access
+// - Array access
 // - Object creation (new keyword)
-// - Field declarations
-// - Control flow: if/else, for, while, switch, do-while
-// - Expressions: binary/unary operators, method calls, array access, object creation
-// - Literals: integers, longs, floats, doubles, strings, null, booleans
+// - This/super references
+//
+// Literals:
+// - Integer (decimal)
+// - Long (L/l suffix)
+// - Float (f/F suffix)
+// - Double (d/D suffix or implicit)
+// - String with escape sequences
+// - Boolean (true/false)
+// - Null
+//
+// Notable NOT Yet Implemented:
+// - Generics/Type parameters
+// - Bitwise operators
+// - Hexadecimal/Octal/Binary number literals
+// - Type casting
+// - Abstract/Final modifiers
+// - Interfaces/Enums
+// - Annotations
+// - Inheritance (extends)
 
 const std = @import("std");
 const StringTable = @import("StringTable.zig");
