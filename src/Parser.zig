@@ -14,7 +14,7 @@ gpa: std.mem.Allocator,
 tokens: TokenList,
 strings: *StringTable,
 ast: Ast,
-fuel: u16,
+fuel: u8,
 
 pub fn parse(
     buf: [:0]const u8,
@@ -53,7 +53,7 @@ fn peekRight(self: *Parser, n: usize) Token {
 }
 
 fn advance(self: *Parser) void {
-    self.fuel = 10000;
+    self.fuel = 255;
     self.tokens.advance();
 }
 
@@ -377,10 +377,10 @@ fn parseForStatement(self: *Parser) void {
     // Check if this is a traditional for or enhanced for (for-each)
     // Enhanced for has: Type Identifier : Expression
     // Traditional for has: (init); (cond); (update)
-    
+
     // Save position to potentially backtrack
     const checkpoint = self.tokens.index;
-    
+
     // Try to detect enhanced for by looking ahead for a colon
     var is_enhanced_for = false;
     var paren_depth: u32 = 1;
@@ -396,11 +396,10 @@ fn parseForStatement(self: *Parser) void {
         }
         self.advance();
     }
-    
+
     // Reset to checkpoint
     self.tokens.index = checkpoint;
-    self.fuel = 10000;
-    
+
     if (is_enhanced_for) {
         self.parseEnhancedForStatement(for_tok);
     } else {
@@ -464,7 +463,7 @@ fn parseInitializer(self: *Parser) void {
         self.parseType();
         const name_tok = self.consumeToken(.identifier).?;
         self.addSibling(.LocalVariableDeclaration, name_tok.str, @intCast(name_tok.offset));
-        
+
         if (self.matchToken(.equal)) {
             self.parseExpression();
         }

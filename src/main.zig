@@ -1230,6 +1230,440 @@ test "while_with_break" {
     try testParse(javaSource, expected);
 }
 
+// Phase 4: Switch Statements
+
+test "switch_basic" {
+    const javaSource =
+        \\public class Control {
+        \\    public void test() {
+        \\        switch (day) {
+        \\            case 1:
+        \\                print("Monday");
+        \\                break;
+        \\            case 2:
+        \\                print("Tuesday");
+        \\                break;
+        \\            default:
+        \\                print("Other");
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Control)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Switch(switch)
+        \\        Identifier(day)
+        \\        CaseBlock(case)
+        \\          Literal(1)
+        \\          Statement(_)
+        \\            MethodCall(print)
+        \\              Literal(Monday)
+        \\          Break(break)
+        \\        CaseBlock(case)
+        \\          Literal(2)
+        \\          Statement(_)
+        \\            MethodCall(print)
+        \\              Literal(Tuesday)
+        \\          Break(break)
+        \\        DefaultBlock(default)
+        \\          Statement(_)
+        \\            MethodCall(print)
+        \\              Literal(Other)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "switch_fallthrough" {
+    const javaSource =
+        \\public class Control {
+        \\    public void test() {
+        \\        switch (x) {
+        \\            case 1:
+        \\            case 2:
+        \\                result = "small";
+        \\                break;
+        \\            case 3:
+        \\                result = "large";
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Control)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Switch(switch)
+        \\        Identifier(x)
+        \\        CaseBlock(case)
+        \\          Literal(1)
+        \\        CaseBlock(case)
+        \\          Literal(2)
+        \\          Statement(_)
+        \\            Identifier(result)
+        \\            BinaryOp(=)
+        \\            Literal(small)
+        \\          Break(break)
+        \\        CaseBlock(case)
+        \\          Literal(3)
+        \\          Statement(_)
+        \\            Identifier(result)
+        \\            BinaryOp(=)
+        \\            Literal(large)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "switch_nested" {
+    const javaSource =
+        \\public class Control {
+        \\    public void test() {
+        \\        switch (outer) {
+        \\            case 1:
+        \\                switch (inner) {
+        \\                    case 1:
+        \\                        x = 1;
+        \\                        break;
+        \\                }
+        \\                break;
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Control)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Switch(switch)
+        \\        Identifier(outer)
+        \\        CaseBlock(case)
+        \\          Literal(1)
+        \\          Switch(switch)
+        \\            Identifier(inner)
+        \\            CaseBlock(case)
+        \\              Literal(1)
+        \\              Statement(_)
+        \\                Identifier(x)
+        \\                BinaryOp(=)
+        \\                Literal(1)
+        \\              Break(break)
+        \\          Break(break)
+    ;
+    try testParse(javaSource, expected);
+}
+
+// Phase 5: Break and Continue Statements
+
+test "break_in_for" {
+    const javaSource =
+        \\public class Control {
+        \\    public void test() {
+        \\        for (int i = 0; i < 100; i++) {
+        \\            if (i == 50) break;
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Control)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      ForLoop(for)
+        \\        Statement(_)
+        \\          Type(int)
+        \\          LocalVariableDeclaration(i)
+        \\          BinaryOp(=)
+        \\          Literal(0)
+        \\        Identifier(i)
+        \\        BinaryOp(<)
+        \\        Literal(100)
+        \\        Statement(_)
+        \\          Identifier(i)
+        \\          UnaryOp(++)
+        \\        Block({)
+        \\          If(if)
+        \\            Identifier(i)
+        \\            BinaryOp(==)
+        \\            Literal(50)
+        \\            Break(break)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "break_in_while" {
+    const javaSource =
+        \\public class Control {
+        \\    public void test() {
+        \\        while (true) {
+        \\            if (condition) break;
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Control)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      WhileLoop(while)
+        \\        Literal(true)
+        \\        Block({)
+        \\          If(if)
+        \\            Identifier(condition)
+        \\            Break(break)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "continue_in_for" {
+    const javaSource =
+        \\public class Control {
+        \\    public void test() {
+        \\        for (int i = 0; i < 10; i++) {
+        \\            if (i % 2 == 0) continue;
+        \\            sum += i;
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Control)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      ForLoop(for)
+        \\        Statement(_)
+        \\          Type(int)
+        \\          LocalVariableDeclaration(i)
+        \\          BinaryOp(=)
+        \\          Literal(0)
+        \\        Identifier(i)
+        \\        BinaryOp(<)
+        \\        Literal(10)
+        \\        Statement(_)
+        \\          Identifier(i)
+        \\          UnaryOp(++)
+        \\        Block({)
+        \\          If(if)
+        \\            Identifier(i)
+        \\            BinaryOp(%)
+        \\            Literal(2)
+        \\            BinaryOp(==)
+        \\            Literal(0)
+        \\            Continue(continue)
+        \\          Statement(_)
+        \\            Identifier(sum)
+        \\            BinaryOp(+=)
+        \\            Identifier(i)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "continue_in_while" {
+    const javaSource =
+        \\public class Control {
+        \\    public void test() {
+        \\        while (i < 100) {
+        \\            if (skip(i)) {
+        \\                i++;
+        \\                continue;
+        \\            }
+        \\            process(i);
+        \\            i++;
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Control)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      WhileLoop(while)
+        \\        Identifier(i)
+        \\        BinaryOp(<)
+        \\        Literal(100)
+        \\        Block({)
+        \\          If(if)
+        \\            MethodCall(skip)
+        \\              Identifier(i)
+        \\            Block({)
+        \\              Statement(_)
+        \\                Identifier(i)
+        \\                UnaryOp(++)
+        \\              Continue(continue)
+        \\          Statement(_)
+        \\            MethodCall(process)
+        \\              Identifier(i)
+        \\          Statement(_)
+        \\            Identifier(i)
+        \\            UnaryOp(++)
+    ;
+    try testParse(javaSource, expected);
+}
+
+// Phase 6: Complex Combinations
+
+test "if_with_nested_loops" {
+    const javaSource =
+        \\public class Control {
+        \\    public void test() {
+        \\        if (enabled) {
+        \\            for (int i = 0; i < 10; i++) {
+        \\                while (condition) {
+        \\                    process();
+        \\                }
+        \\            }
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Control)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      If(if)
+        \\        Identifier(enabled)
+        \\        Block({)
+        \\          ForLoop(for)
+        \\            Statement(_)
+        \\              Type(int)
+        \\              LocalVariableDeclaration(i)
+        \\              BinaryOp(=)
+        \\              Literal(0)
+        \\            Identifier(i)
+        \\            BinaryOp(<)
+        \\            Literal(10)
+        \\            Statement(_)
+        \\              Identifier(i)
+        \\              UnaryOp(++)
+        \\            Block({)
+        \\              WhileLoop(while)
+        \\                Identifier(condition)
+        \\                Block({)
+        \\                  Statement(_)
+        \\                    MethodCall(process)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "switch_with_loops" {
+    const javaSource =
+        \\public class Control {
+        \\    public void test() {
+        \\        switch (mode) {
+        \\            case FAST:
+        \\                for (int i = 0; i < items.length; i++) {
+        \\                    process(items[i]);
+        \\                }
+        \\                break;
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Control)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Switch(switch)
+        \\        Identifier(mode)
+        \\        CaseBlock(case)
+        \\          Identifier(FAST)
+        \\          ForLoop(for)
+        \\            Statement(_)
+        \\              Type(int)
+        \\              LocalVariableDeclaration(i)
+        \\              BinaryOp(=)
+        \\              Literal(0)
+        \\            Identifier(i)
+        \\            BinaryOp(<)
+        \\            Identifier(items)
+        \\            FieldAccess(length)
+        \\            Statement(_)
+        \\              Identifier(i)
+        \\              UnaryOp(++)
+        \\            Block({)
+        \\              Statement(_)
+        \\                MethodCall(process)
+        \\                  Identifier(items)
+        \\                  ArrayAccess([)
+        \\                    Identifier(i)
+        \\          Break(break)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "multiple_break_continue_different_scopes" {
+    const javaSource =
+        \\public class Control {
+        \\    public void test() {
+        \\        for (int i = 0; i < 10; i++) {
+        \\            if (i % 2 == 0) continue;
+        \\            for (int j = 0; j < 10; j++) {
+        \\                if (data[i][j] == target) break;
+        \\            }
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Control)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      ForLoop(for)
+        \\        Statement(_)
+        \\          Type(int)
+        \\          LocalVariableDeclaration(i)
+        \\          BinaryOp(=)
+        \\          Literal(0)
+        \\        Identifier(i)
+        \\        BinaryOp(<)
+        \\        Literal(10)
+        \\        Statement(_)
+        \\          Identifier(i)
+        \\          UnaryOp(++)
+        \\        Block({)
+        \\          If(if)
+        \\            Identifier(i)
+        \\            BinaryOp(%)
+        \\            Literal(2)
+        \\            BinaryOp(==)
+        \\            Literal(0)
+        \\            Continue(continue)
+        \\          ForLoop(for)
+        \\            Statement(_)
+        \\              Type(int)
+        \\              LocalVariableDeclaration(j)
+        \\              BinaryOp(=)
+        \\              Literal(0)
+        \\            Identifier(j)
+        \\            BinaryOp(<)
+        \\            Literal(10)
+        \\            Statement(_)
+        \\              Identifier(j)
+        \\              UnaryOp(++)
+        \\            Block({)
+        \\              If(if)
+        \\                Identifier(data)
+        \\                ArrayAccess([)
+        \\                  Identifier(i)
+        \\                ArrayAccess([)
+        \\                  Identifier(j)
+        \\                BinaryOp(==)
+        \\                Identifier(target)
+        \\                Break(break)
+    ;
+    try testParse(javaSource, expected);
+}
+
 const std = @import("std");
 const StringTable = @import("StringTable.zig");
 const Tokenizer = @import("Tokenizer.zig");
