@@ -800,7 +800,7 @@ fn parsePrimaryExpr(self: *Parser) void {
     if (tok.type == .eof) return;
 
     switch (tok.type) {
-        .number, .number_long, .number_double => {
+        .number, .number_long, .number_double, .number_float => {
             self.advance();
             self.addSibling(.Literal, tok.str, @intCast(tok.offset));
         },
@@ -825,6 +825,10 @@ fn parsePrimaryExpr(self: *Parser) void {
             self.advance();
         },
         .char_literal => {
+            self.addSibling(.Literal, tok.str, @intCast(tok.offset));
+            self.advance();
+        },
+        .null_literal => {
             self.addSibling(.Literal, tok.str, @intCast(tok.offset));
             self.advance();
         },

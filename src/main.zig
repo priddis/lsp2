@@ -1664,6 +1664,205 @@ test "multiple_break_continue_different_scopes" {
     try testParse(javaSource, expected);
 }
 
+// Phase 7: Literals
+
+test "integer_decimal_literals" {
+    const javaSource =
+        \\public class Literals {
+        \\    public void test() {
+        \\        int a = 0;
+        \\        int b = 123;
+        \\        int c = 1000000;
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Literals)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(a)
+        \\        BinaryOp(=)
+        \\        Literal(0)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(b)
+        \\        BinaryOp(=)
+        \\        Literal(123)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(c)
+        \\        BinaryOp(=)
+        \\        Literal(1000000)
+    ;
+    try testParse(javaSource, expected);
+    }
+
+    test "long_literals" {
+    const javaSource =
+       \\public class Literals {
+       \\    public void test() {
+       \\        long a = 1L;
+       \\        long b = 1000l;
+       \\    }
+       \\}
+    ;
+    const expected =
+       \\PublicClassDecl(Literals)
+       \\  Type(void)
+       \\  PublicMethodDecl(test)
+       \\    Block({)
+       \\      Statement(_)
+       \\        Type(long)
+       \\        LocalVariableDeclaration(a)
+       \\        BinaryOp(=)
+       \\        Literal(1L)
+       \\      Statement(_)
+       \\        Type(long)
+       \\        LocalVariableDeclaration(b)
+       \\        BinaryOp(=)
+       \\        Literal(1000l)
+    ;
+    try testParse(javaSource, expected);
+    }
+
+    test "float_literals" {
+    const javaSource =
+       \\public class Literals {
+       \\    public void test() {
+       \\        float a = 1.5f;
+       \\        float b = 0.5F;
+       \\        float c = 1e5f;
+       \\    }
+       \\}
+    ;
+    const expected =
+       \\PublicClassDecl(Literals)
+       \\  Type(void)
+       \\  PublicMethodDecl(test)
+       \\    Block({)
+       \\      Statement(_)
+       \\        Type(float)
+       \\        LocalVariableDeclaration(a)
+       \\        BinaryOp(=)
+       \\        Literal(1.5f)
+       \\      Statement(_)
+       \\        Type(float)
+       \\        LocalVariableDeclaration(b)
+       \\        BinaryOp(=)
+       \\        Literal(0.5F)
+       \\      Statement(_)
+       \\        Type(float)
+       \\        LocalVariableDeclaration(c)
+       \\        BinaryOp(=)
+       \\        Literal(1e5f)
+    ;
+    try testParse(javaSource, expected);
+    }
+
+    test "double_literals" {
+        const javaSource =
+            \\public class Literals {
+            \\    public void test() {
+            \\        double a = 1.5;
+            \\        double b = 1.5d;
+            \\        double c = 1.5D;
+            \\    }
+            \\}
+        ;
+        const expected =
+            \\PublicClassDecl(Literals)
+            \\  Type(void)
+            \\  PublicMethodDecl(test)
+            \\    Block({)
+            \\      Statement(_)
+            \\        Type(double)
+            \\        LocalVariableDeclaration(a)
+            \\        BinaryOp(=)
+            \\        Literal(1.5)
+            \\      Statement(_)
+            \\        Type(double)
+            \\        LocalVariableDeclaration(b)
+            \\        BinaryOp(=)
+            \\        Literal(1.5d)
+            \\      Statement(_)
+            \\        Type(double)
+            \\        LocalVariableDeclaration(c)
+            \\        BinaryOp(=)
+            \\        Literal(1.5D)
+        ;
+        try testParse(javaSource, expected);
+}
+
+test "string_literals" {
+    const javaSource =
+        \\public class Literals {
+        \\    public void test() {
+        \\        String a = "hello";
+        \\        String b = "";
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Literals)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(String)
+        \\        LocalVariableDeclaration(a)
+        \\        BinaryOp(=)
+        \\        Literal(hello)
+        \\      Statement(_)
+        \\        Type(String)
+        \\        LocalVariableDeclaration(b)
+        \\        BinaryOp(=)
+        \\        Literal()
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "null_literal" {
+    const javaSource =
+        \\public class Literals {
+        \\    public void test() {
+        \\        Object o = null;
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Literals)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(Object)
+        \\        LocalVariableDeclaration(o)
+        \\        BinaryOp(=)
+        \\        Literal(null)
+    ;
+    try testParse(javaSource, expected);
+}
+
+// Phase 8: High Priority Features - Testing Status
+
+// NOTE: The following high-priority features are NOT YET IMPLEMENTED in the parser:
+// 1. Constructors - Causes parser panic
+// 2. Return statements - Not recognized
+// 3. Try-catch-finally - Not implemented
+// 4. Do-while loops - Not implemented  
+// 5. Object creation (new keyword) - Not implemented
+//
+// When these features are implemented, tests can be added to verify their behavior.
+// For now, the parser handles the following features:
+// - Method declarations (void return)
+// - Field declarations
+// - Control flow: if/else, for, while, switch
+// - Expressions: binary/unary operators, method calls, array access
+// - Literals: integers, longs, floats, doubles, strings, null, booleans
+
 const std = @import("std");
 const StringTable = @import("StringTable.zig");
 const Tokenizer = @import("Tokenizer.zig");

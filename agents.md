@@ -12,9 +12,10 @@ Strings are stored in the StringTable. References to strings are passed as Strin
 
 ## Commands you can use
 - build: `zig build` 
-- run a single test: `zig build test -Dtest-filter="<test-name"`
+- run a single test: `zig build test -Dtest-filter="<test-name>"`
 - run all tests: `zig build test`
   - NOTE: if this command returns no output, then that indicates all tests passed
+  - To check if there are failing tests, you must grep for the word 'failed'
 
 ## Code Style
 - Use switch statements instead of if-else chains

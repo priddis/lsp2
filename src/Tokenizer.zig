@@ -5,6 +5,8 @@ const StringHandle = StringTable.StringHandle;
 const State = enum {
     start,
     numeric,
+    numeric_decimal,
+    numeric_exponent,
     identifier,
     string_double,
     string_single,
@@ -217,14 +219,151 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 i += 1;
                 continue :tokenize_loop .numeric;
             },
-
-            //Token end states
-            'l', 'L' => |c| {
-                next_token.type = Constants.get(&.{c}) orelse .number;
+            '.' => {
+                // Check if next char is a digit (decimal point in float)
+                if (i + 1 < text.len and std.ascii.isDigit(text[i + 1])) {
+                    i += 1;
+                    continue :tokenize_loop .numeric_decimal;
+                } else {
+                    // Not a decimal, end the number
+                    next_token.type = .number;
+                    const token_str = text[next_token.offset..i];
+                    const handle = try string_table.put(token_str);
+                    next_token.str = handle;
+                    next_token.length = i - next_token.offset;
+                    try tokens.append(gpa, next_token);
+                    continue :tokenize_loop .start;
+                }
+            },
+            'e', 'E' => {
+                i += 1;
+                // Handle optional sign
+                if (i < text.len and (text[i] == '+' or text[i] == '-')) {
+                    i += 1;
+                }
+                continue :tokenize_loop .numeric_exponent;
+            },
+            'f', 'F' => {
+                next_token.type = .number_float;
                 const token_str = text[next_token.offset .. i + 1];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
+                next_token.length = i - next_token.offset + 1;
+                try tokens.append(gpa, next_token);
+                i += 1;
+                continue :tokenize_loop .start;
+            },
+            'd', 'D' => {
+                next_token.type = .number_double;
+                const token_str = text[next_token.offset .. i + 1];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset + 1;
+                try tokens.append(gpa, next_token);
+                i += 1;
+                continue :tokenize_loop .start;
+            },
+            'l', 'L' => {
+                next_token.type = .number_long;
+                const token_str = text[next_token.offset .. i + 1];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset + 1;
+                try tokens.append(gpa, next_token);
+                i += 1;
+                continue :tokenize_loop .start;
+            },
+            0 => {
+                next_token.type = .number;
+                const token_str = text[next_token.offset..i];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
                 next_token.length = i - next_token.offset;
+                try tokens.append(gpa, next_token);
+                break :tokenize_loop;
+            },
+            else => {
+                next_token.type = .number;
+                const token_str = text[next_token.offset..i];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset;
+                try tokens.append(gpa, next_token);
+                continue :tokenize_loop .start;
+            },
+        },
+        .numeric_decimal => switch (text[i]) {
+            '0'...'9' => {
+                i += 1;
+                continue :tokenize_loop .numeric_decimal;
+            },
+            'e', 'E' => {
+                i += 1;
+                if (i < text.len and (text[i] == '+' or text[i] == '-')) {
+                    i += 1;
+                }
+                continue :tokenize_loop .numeric_exponent;
+            },
+            'f', 'F' => {
+                next_token.type = .number_float;
+                const token_str = text[next_token.offset .. i + 1];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset + 1;
+                try tokens.append(gpa, next_token);
+                i += 1;
+                continue :tokenize_loop .start;
+            },
+            'd', 'D' => {
+                next_token.type = .number_double;
+                const token_str = text[next_token.offset .. i + 1];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset + 1;
+                try tokens.append(gpa, next_token);
+                i += 1;
+                continue :tokenize_loop .start;
+            },
+            0 => {
+                next_token.type = .number;
+                const token_str = text[next_token.offset..i];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset;
+                try tokens.append(gpa, next_token);
+                break :tokenize_loop;
+            },
+            else => {
+                next_token.type = .number;
+                const token_str = text[next_token.offset..i];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset;
+                try tokens.append(gpa, next_token);
+                continue :tokenize_loop .start;
+            },
+        },
+        .numeric_exponent => switch (text[i]) {
+            '0'...'9' => {
+                i += 1;
+                continue :tokenize_loop .numeric_exponent;
+            },
+            'f', 'F' => {
+                next_token.type = .number_float;
+                const token_str = text[next_token.offset .. i + 1];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset + 1;
+                try tokens.append(gpa, next_token);
+                i += 1;
+                continue :tokenize_loop .start;
+            },
+            'd', 'D' => {
+                next_token.type = .number_double;
+                const token_str = text[next_token.offset .. i + 1];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset + 1;
                 try tokens.append(gpa, next_token);
                 i += 1;
                 continue :tokenize_loop .start;
@@ -283,6 +422,13 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 i += 1;
                 continue :tokenize_loop .start;
             },
+            '\\' => {
+                i += 1;
+                if (i < text.len) {
+                    i += 1;
+                }
+                continue :tokenize_loop .string_double;
+            },
             0 => {
                 std.debug.panic("Unterminated string literal", .{});
             },
@@ -301,6 +447,13 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 try tokens.append(gpa, next_token);
                 i += 1;
                 continue :tokenize_loop .start;
+            },
+            '\\' => {
+                i += 1;
+                if (i < text.len) {
+                    i += 1;
+                }
+                continue :tokenize_loop .string_single;
             },
             0 => {
                 std.debug.panic("Unterminated char literal", .{});
@@ -321,6 +474,7 @@ pub const TokenType = enum {
     annotation,
     number,
     number_double,
+    number_float,
     number_long,
     string_literal,
     char_literal,
@@ -379,6 +533,7 @@ pub const TokenType = enum {
     void_keyword,
     bool_literal_true,
     bool_literal_false,
+    null_literal,
     
     //Symbols
     lparen,
@@ -508,6 +663,7 @@ const Constants = std.StaticStringMap(TokenType).initComptime(.{
     .{ "void", .void_keyword },
     .{ "true", .bool_literal_true },
     .{ "false", .bool_literal_false },
+    .{ "null", .null_literal },
     .{ "+", .plus },
     .{ "-", .minus },
     .{ "/", .slash },
