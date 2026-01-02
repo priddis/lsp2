@@ -216,6 +216,34 @@ fn parseClassMember(self: *Parser) void {
         }
     }
 
+    // Check if this could be a constructor (identifier followed by lparen)
+    // Constructors don't have a return type, so they're just: ClassName(params) { ... }
+    if (self.matchToken(.identifier)) {
+        const checkpoint = self.tokens.index;
+        const identifier = self.consumeToken(.identifier).?;
+        
+        if (self.matchToken(.lparen)) {
+            // This is a constructor
+            const method_tag = mods.getMethodTag();
+            const method_node = self.openParent(method_tag, identifier.str, @intCast(identifier.offset));
+            
+            self.parseParameterList();
+            
+            // Method body or semicolon (abstract/interface methods)
+            if (self.matchToken(.lcurly)) {
+                self.parseBlock();
+            } else {
+                self.expectToken(.semicolon);
+            }
+            
+            self.closeParent(method_node, self.ast.last());
+            return;
+        }
+        
+        // Not a constructor, reset and parse as type + member
+        self.tokens.index = checkpoint;
+    }
+
     // Parse return type (or field type)
     self.parseType();
     if (self.ast.getTag(self.ast.last()) != .Type) {
@@ -565,7 +593,10 @@ fn parseTryStatement(self: *Parser) void {
 
         self.expectToken(.lparen);
         self.parseType();
-        self.expectToken(.identifier);
+        
+        if (self.consumeToken(.identifier)) |param_tok| {
+            self.addSibling(.Parameter, param_tok.str, @intCast(param_tok.offset));
+        }
         self.expectToken(.rparen);
 
         self.parseBlock();
@@ -693,8 +724,9 @@ fn parseRelationalExpr(self: *Parser) void {
         const op_tok = self.peek();
         self.advance();
         if (op_tok.type == .instanceof_keyword) {
-            self.addSibling(.InstanceofExpression, op_tok.str, @intCast(op_tok.offset));
+            const instanceof_node = self.openParent(.InstanceofExpression, op_tok.str, @intCast(op_tok.offset));
             self.parseType();
+            self.closeParent(instanceof_node, self.ast.last());
         } else {
             self.addSibling(.BinaryOp, op_tok.str, @intCast(op_tok.offset));
             self.parseAdditiveExpr();
@@ -841,21 +873,23 @@ fn parsePrimaryExpr(self: *Parser) void {
             self.addSibling(.SuperExpression, tok.str, @intCast(tok.offset));
         },
         .new_keyword => {
-            self.advance();
-            self.addSibling(.NewExpression, tok.str, @intCast(tok.offset));
+           self.advance();
+           const new_node = self.openParent(.NewExpression, tok.str, @intCast(tok.offset));
 
-            // Parse type
-            self.parseType();
+           // Parse type
+           self.parseType();
 
-            if (self.matchToken(.lparen)) {
-                // Constructor call: new Type(args)
-                self.parseArgumentList();
-            } else if (self.matchToken(.lbracket)) {
-                // Array creation: new Type[size]
-                self.advance();
-                self.parseExpression();
-                self.expectToken(.rbracket);
-            }
+           if (self.matchToken(.lparen)) {
+               // Constructor call: new Type(args)
+               self.parseArgumentList();
+           } else if (self.matchToken(.lbracket)) {
+               // Array creation: new Type[size]
+               self.advance();
+               self.parseExpression();
+               self.expectToken(.rbracket);
+           }
+           
+           self.closeParent(new_node, self.ast.last());
         },
         .lparen => {
             // Parenthesized expression

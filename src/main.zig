@@ -1846,21 +1846,253 @@ test "null_literal" {
     try testParse(javaSource, expected);
 }
 
-// Phase 8: High Priority Features - Testing Status
+// Phase 8: High Priority Features
 
-// NOTE: The following high-priority features are NOT YET IMPLEMENTED in the parser:
-// 1. Constructors - Causes parser panic
-// 2. Return statements - Not recognized
-// 3. Try-catch-finally - Not implemented
-// 4. Do-while loops - Not implemented  
-// 5. Object creation (new keyword) - Not implemented
+test "return_statement" {
+    const javaSource =
+        \\public class ReturnTest {
+        \\    public int getValue() {
+        \\        return 42;
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(ReturnTest)
+        \\  Type(int)
+        \\  PublicMethodDecl(getValue)
+        \\    Block({)
+        \\      Return(return)
+        \\        Literal(42)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "return_statement_void" {
+    const javaSource =
+        \\public class ReturnTest {
+        \\    public void doSomething() {
+        \\        return;
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(ReturnTest)
+        \\  Type(void)
+        \\  PublicMethodDecl(doSomething)
+        \\    Block({)
+        \\      Return(return)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "constructor" {
+    const javaSource =
+        \\public class Person {
+        \\    public Person() {
+        \\        System.out.println("Created");
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Person)
+        \\  PublicMethodDecl(Person)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Identifier(System)
+        \\        FieldAccess(out)
+        \\        MethodCall(println)
+        \\          Literal(Created)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "try_catch_finally" {
+    const javaSource =
+        \\public class TryTest {
+        \\    public void test() {
+        \\        try {
+        \\            int x = 5;
+        \\        } catch (Exception e) {
+        \\            System.out.println("Error");
+        \\        } finally {
+        \\            System.out.println("Done");
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(TryTest)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Try(try)
+        \\        Block({)
+        \\          Statement(_)
+        \\            Type(int)
+        \\            LocalVariableDeclaration(x)
+        \\            BinaryOp(=)
+        \\            Literal(5)
+        \\        CatchBlock(catch)
+        \\          Type(Exception)
+        \\          Parameter(e)
+        \\          Block({)
+        \\            Statement(_)
+        \\              Identifier(System)
+        \\              FieldAccess(out)
+        \\              MethodCall(println)
+        \\                Literal(Error)
+        \\        FinallyBlock(finally)
+        \\          Block({)
+        \\            Statement(_)
+        \\              Identifier(System)
+        \\              FieldAccess(out)
+        \\              MethodCall(println)
+        \\                Literal(Done)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "do_while_loop" {
+    const javaSource =
+        \\public class DoWhileTest {
+        \\    public void test() {
+        \\        int count = 0;
+        \\        do {
+        \\            count++;
+        \\        } while (count < 10);
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(DoWhileTest)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(count)
+        \\        BinaryOp(=)
+        \\        Literal(0)
+        \\      DoWhileLoop(do)
+        \\        Block({)
+        \\          Statement(_)
+        \\            Identifier(count)
+        \\            UnaryOp(++)
+        \\        Identifier(count)
+        \\        BinaryOp(<)
+        \\        Literal(10)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "object_creation" {
+    const javaSource =
+        \\public class NewTest {
+        \\    public void test() {
+        \\        String s = new String("hello");
+        \\        ArrayList list = new ArrayList();
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(NewTest)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(String)
+        \\        LocalVariableDeclaration(s)
+        \\        BinaryOp(=)
+        \\        NewExpression(new)
+        \\          Type(String)
+        \\          Literal(hello)
+        \\      Statement(_)
+        \\        Type(ArrayList)
+        \\        LocalVariableDeclaration(list)
+        \\        BinaryOp(=)
+        \\        NewExpression(new)
+        \\          Type(ArrayList)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "instanceof_operator" {
+    const javaSource =
+        \\public class InstanceofTest {
+        \\    public void test() {
+        \\        Object obj = new String("test");
+        \\        boolean isString = obj instanceof String;
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(InstanceofTest)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(Object)
+        \\        LocalVariableDeclaration(obj)
+        \\        BinaryOp(=)
+        \\        NewExpression(new)
+        \\          Type(String)
+        \\          Literal(test)
+        \\      Statement(_)
+        \\        Type(boolean)
+        \\        LocalVariableDeclaration(isString)
+        \\        BinaryOp(=)
+        \\        Identifier(obj)
+        \\        InstanceofExpression(instanceof)
+        \\          Type(String)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "ternary_operator" {
+    const javaSource =
+        \\public class TernaryTest {
+        \\    public void test() {
+        \\        int x = 5;
+        \\        int result = x > 3 ? 10 : 20;
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(TernaryTest)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(x)
+        \\        BinaryOp(=)
+        \\        Literal(5)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(result)
+        \\        BinaryOp(=)
+        \\        Identifier(x)
+        \\        BinaryOp(>)
+        \\        Literal(3)
+        \\        TernaryOp(?)
+        \\        Literal(10)
+        \\        Literal(20)
+    ;
+    try testParse(javaSource, expected);
+}
+
+// Phase 8: All high-priority features implemented!
 //
-// When these features are implemented, tests can be added to verify their behavior.
-// For now, the parser handles the following features:
-// - Method declarations (void return)
+// The parser now handles the following features:
+// - Method declarations (void and non-void return)
+// - Return statements
+// - Constructor declarations
+// - Try-catch-finally blocks
+// - Do-while loops
+// - Object creation (new keyword)
 // - Field declarations
-// - Control flow: if/else, for, while, switch
-// - Expressions: binary/unary operators, method calls, array access
+// - Control flow: if/else, for, while, switch, do-while
+// - Expressions: binary/unary operators, method calls, array access, object creation
 // - Literals: integers, longs, floats, doubles, strings, null, booleans
 
 const std = @import("std");

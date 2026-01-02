@@ -62,11 +62,11 @@
 ## Not Yet Implemented
 
 ### High Priority
-- ❌ Constructors
-- ❌ Return statements
-- ❌ Try-catch-finally blocks
-- ❌ Do-while loops
-- ❌ Object creation (new keyword)
+- ✅ Constructors
+- ✅ Return statements
+- ✅ Try-catch-finally blocks
+- ✅ Do-while loops
+- ✅ Object creation (new keyword)
 
 ### Method Features
 - ❌ Non-void return types for methods
@@ -91,12 +91,12 @@
 - ❌ Generics/type parameters (`<T>`)
 - ❌ Wildcards (`<? extends>`)
 - ❌ Type casting
-- ❌ instanceof operator
+- ✅ instanceof operator
 - ❌ Multi-dimensional array declarations
 - ❌ Character type literals
 
 ### Operators & Expressions
-- ❌ Ternary operator (`? :`)
+- ✅ Ternary operator (`? :`)
 - ❌ Bitwise operators (`&`, `|`, `^`, `~`, `<<`, `>>`)
 - ❌ Compound bitwise assignments (`&=`, `|=`, `^=`, `<<=`, `>>=`)
 - ❌ Method references
@@ -120,18 +120,18 @@
 
 ## Test Statistics
 
-- **Total Tests**: 46 (as of Phase 7)
-- **Passing**: 46
+- **Total Tests**: 55 (as of Phase 8)
+- **Passing**: 55
 - **Failing**: 0
-- **Coverage**: Core language fundamentals, basic OOP, control flow
+- **Coverage**: Core language fundamentals, basic OOP, control flow, return statements, constructors, try-catch-finally, do-while, object creation, instanceof, ternary operator
 
 ## Next Steps for Implementation
 
-1. Implement return statements (needed for non-void methods)
-2. Implement constructors (basic class instantiation)
-3. Add non-void return types to methods
-4. Implement object creation (new keyword)
-5. Add try-catch-finally for exception handling
-6. Implement do-while loops
+1. ✅ Implement return statements (needed for non-void methods) - COMPLETE
+2. ✅ Implement constructors (basic class instantiation) - COMPLETE
+3. ✅ Add non-void return types to methods - Already working
+4. ✅ Implement object creation (new keyword) - COMPLETE
+5. ✅ Add try-catch-finally for exception handling - COMPLETE
+6. ✅ Implement do-while loops - COMPLETE
 7. Add type casting and instanceof
 8. Implement generics support
