@@ -15,7 +15,7 @@ gpa: std.mem.Allocator,
 tokens: TokenList,
 strings: *StringTable,
 ast: Ast,
-fuel: u16,
+fuel: u8,
 
 pub fn parse(
     buf: [:0]const u8,
@@ -30,7 +30,7 @@ pub fn parse(
         .strings = string_table,
         .tokens = tokens,
         .ast = Ast.init(gpa, string_table),
-        .fuel = 65535,
+        .fuel = 255, //DO NOT INCREASE. Assume running out of fuel is a bug.
         .file_name = file_name,
     };
     parser.parseFile();
@@ -73,6 +73,9 @@ fn advance(self: *Parser) void {
 
 fn matchToken(self: *Parser, token_type: Tokenizer.TokenType) bool {
     return self.peek().type == token_type;
+}
+fn matchTokenRight(self: *Parser, token_type: Tokenizer.TokenType, offset: u8) bool {
+    return self.peekRight(offset).type == token_type;
 }
 
 fn expectToken(self: *Parser, token_type: Tokenizer.TokenType) void {
@@ -151,7 +154,6 @@ fn parsePackageDecl(self: *Parser) void {
     }
 }
 
-//Returns true when
 fn parseImportDecl(self: *Parser) void {
     if (!self.matchToken(.import_keyword)) return;
 
@@ -194,20 +196,14 @@ fn parseAnnotation(self: *Parser) void {
 }
 
 fn parseAnnotationArgument(self: *Parser) void {
-    // Check for named argument (key=value)
-    if (self.matchToken(.identifier)) {
-        const checkpoint = self.tokens.index;
-        _ = self.consumeToken(.identifier).?;
-
-        if (self.matchToken(.equal)) {
-            self.advance();
-            self.parseAnnotationValue();
-        } else {
-            // It's just a value, reset and parse as such
-            self.tokens.index = checkpoint;
-            self.parseAnnotationValue();
-        }
+    // Check for named argument (key=value) by looking ahead
+    if (self.matchToken(.identifier) and self.matchTokenRight(.equal, 1)) {
+        // Named argument: consume the key identifier
+        self.expectToken(.identifier);
+        self.advance(); // consume the '='
+        self.parseAnnotationValue();
     } else {
+        // Just a value
         self.parseAnnotationValue();
     }
 }
@@ -330,35 +326,29 @@ fn parseClassMember(self: *Parser) void {
 
     // Check if this could be a constructor (identifier followed by lparen)
     // Constructors don't have a return type, so they're just: ClassName(params) { ... }
-    if (self.matchToken(.identifier)) {
-        const checkpoint = self.tokens.index;
+    if (self.matchToken(.identifier) and self.matchTokenRight(.lparen, 1)) {
+        // This is a constructor
         const identifier = self.consumeToken(.identifier).?;
 
-        if (self.matchToken(.lparen)) {
-            // This is a constructor
-            const method_tag = mods.getMethodTag();
-            const method_node = self.openParent(method_tag, identifier.str, @intCast(identifier.offset));
+        const method_tag = mods.getMethodTag();
+        const method_node = self.openParent(method_tag, identifier.str, @intCast(identifier.offset));
 
-            self.parseParameterList();
+        self.parseParameterList();
 
-            // Handle throws clause
-            if (self.matchToken(.throws_keyword)) {
-                self.parseThrowsClause();
-            }
-
-            // Method body or semicolon (abstract/interface methods)
-            if (self.matchToken(.lcurly)) {
-                self.parseBlock();
-            } else {
-                self.expectToken(.semicolon);
-            }
-
-            self.closeParent(method_node, self.ast.last());
-            return;
+        // Handle throws clause
+        if (self.matchToken(.throws_keyword)) {
+            self.parseThrowsClause();
         }
 
-        // Not a constructor, reset and parse as type + member
-        self.tokens.index = checkpoint;
+        // Method body or semicolon (abstract/interface methods)
+        if (self.matchToken(.lcurly)) {
+            self.parseBlock();
+        } else {
+            self.expectToken(.semicolon);
+        }
+
+        self.closeParent(method_node, self.ast.last());
+        return;
     }
 
     // Parse return type (or field type)
@@ -668,7 +658,7 @@ fn parseInitializer(self: *Parser) void {
     // Check if this is a variable declaration or expression
     // Need to check for type followed by identifier (or type followed by [] and then identifier)
     var is_declaration = false;
-    
+
     if (self.peek().isTypeOrIdentifier()) {
         const next_tok = self.peekRight(1);
         // Check: type identifier, or type [] identifier, or type [] [] identifier, etc.
@@ -688,7 +678,7 @@ fn parseInitializer(self: *Parser) void {
             is_declaration = true;
         }
     }
-    
+
     if (is_declaration) {
         // Local variable declaration
         const stmt_node = self.openParent(.Statement, .empty, @intCast(self.peek().offset));
@@ -856,12 +846,12 @@ fn looksLikeTypeDeclaration(self: *Parser) bool {
     // Now check what comes next: < (generic), [ (array), or identifier (variable name)
     if (offset < 10) {
         const tok = self.peekRight(offset);
-        
+
         // Handle generics: Type<...>
         if (tok.type == .lessthan) {
             return true; // Generic type with variable declaration
         }
-        
+
         // Handle arrays: Type[] or Type[][] etc.
         if (tok.type == .lbracket) {
             // Skip past array brackets
@@ -880,7 +870,7 @@ fn looksLikeTypeDeclaration(self: *Parser) bool {
             }
             return false;
         }
-        
+
         // Direct identifier after type (no generics or arrays)
         if (tok.isTypeOrIdentifier()) {
             return true;
@@ -912,7 +902,7 @@ fn parseAssignment(self: *Parser) void {
             self.advance(); // consume =
             // Add BinaryOp for the assignment
             self.addSibling(.BinaryOp, self.tokens.tokens.items[self.tokens.index - 1].str, @intCast(self.tokens.tokens.items[self.tokens.index - 1].offset));
-            
+
             // Check if this is an array initializer {1, 2, 3}
             if (self.matchToken(.lcurly)) {
                 const init_node = self.openParent(.ArrayInitializer, StringHandle.empty, @intCast(self.peek().offset));
@@ -1199,7 +1189,7 @@ fn parsePrimaryExpr(self: *Parser) void {
                     // Parse array initializer: new Type[] { expr, expr, ... }
                     const init_node = self.openParent(.ArrayInitializer, StringHandle.empty, @intCast(self.peek().offset));
                     self.expectToken(.lcurly);
-                    
+
                     if (!self.matchToken(.rcurly)) {
                         self.parseExpression();
                         while (self.matchToken(.comma)) {
@@ -1208,7 +1198,7 @@ fn parsePrimaryExpr(self: *Parser) void {
                             self.parseExpression();
                         }
                     }
-                    
+
                     self.expectToken(.rcurly);
                     self.closeParent(init_node, self.ast.last());
                 } else {
@@ -1616,98 +1606,82 @@ fn collectModifiers(self: *Parser) Modifiers {
 /// Anonymous class: new Type() { @Override void method() {} }
 /// Key difference: array initializers contain expressions separated by commas/closing brace.
 /// Anonymous classes contain member declarations (which may have modifiers/types).
+/// This uses direct token access (peekRight) to avoid consuming fuel.
 fn isArrayInitializerBlock(self: *Parser) bool {
-    // Save current position
-    const checkpoint = self.tokens.index;
-    
-    // We're at '{'
+    // We're currently at '{'
     if (!self.matchToken(.lcurly)) {
         return false;
     }
-    self.advance();
-    
-    // Empty braces {} - could be either, but treat as array initializer (empty array)
-    if (self.matchToken(.rcurly)) {
-        self.tokens.index = checkpoint;
+
+    // Check first token after '{'
+    const first_tok_offset: usize = 1;
+    const first_tok = self.tokens.peekRight(first_tok_offset);
+
+    // Empty braces {} - treat as array initializer
+    if (first_tok.type == .rcurly) {
         return true;
     }
-    
-    // Look for patterns that indicate array initializer vs class member
-    // Array initializers: start with expression-like tokens or arrays/objects
-    // Class members: start with modifiers (public, private, etc.) or keywords
-    
-    const first_tok = self.peek();
-    
+
     // Tokens that unambiguously indicate class member declarations
     const is_modifier = switch (first_tok.type) {
-        .public_keyword, .private_keyword, .protected_keyword,
-        .static_keyword, .final_keyword, .abstract_keyword,
-        .synchronized_keyword, .volatile_keyword, .transient_keyword,
-        .strictfp_keyword, .native_keyword,
-        .default_keyword => true,
+        .public_keyword, .private_keyword, .protected_keyword, .static_keyword, .final_keyword, .abstract_keyword, .synchronized_keyword, .volatile_keyword, .transient_keyword, .strictfp_keyword, .native_keyword, .default_keyword => true,
         else => false,
     };
-    
+
     if (is_modifier) {
-        self.tokens.index = checkpoint;
         return false;
     }
-    
+
     // Check if it looks like an annotation (indicating class member)
     if (first_tok.type == .at) {
-        self.tokens.index = checkpoint;
         return false;
     }
-    
-    // Scan a bit ahead to look for patterns
-    // Array initializers: primitive/identifier followed by comma, closing brace, or another expression
-    // Class members: type keyword followed by identifier and (parentheses or equals)
-    
+
+    // Scan a limited window ahead to look for distinguishing patterns
+    // We look for commas (array), or patterns suggesting methods/fields (class)
+    // Limit scan to 30 tokens ahead to avoid excessive lookahead
+
     var depth: u32 = 1;
-    var is_likely_array_init = false;
+    var offset: usize = 1;
     var found_comma = false;
-    var token_count: u32 = 0;
-    
-    while (depth > 0 and self.tokens.index < self.tokens.tokens.items.len and token_count < 20) {
-        const tok = self.peek();
-        token_count += 1;
-        
+    var last_tok_type: Tokenizer.TokenType = first_tok.type;
+
+    while (depth > 0 and offset < 30) {
+        const tok = self.tokens.peekRight(offset);
+
+        if (tok.type == .eof) {
+            break;
+        }
+
         switch (tok.type) {
             .lcurly => {
                 depth += 1;
-                self.advance();
             },
             .rcurly => {
                 depth -= 1;
-                if (depth == 0) {
-                    // Reached end of block
-                    break;
-                }
-                self.advance();
             },
             .comma => {
                 // Comma strongly suggests array initializer
-                found_comma = true;
-                is_likely_array_init = true;
-                self.advance();
+                if (depth == 1) {
+                    found_comma = true;
+                }
             },
             .lparen => {
-                // Parentheses could indicate method (class member) or constructor call
-                // For now, if we see ( without prior comma, lean toward class member
-                if (!found_comma) {
-                    self.tokens.index = checkpoint;
+                // Parentheses after 'new' suggest constructor call (array element), not method declaration
+                // Method declarations typically come after modifiers or types, not 'new'
+                // Only return false if we see a method-like pattern: ( without 'new' nearby
+                if (depth == 1 and !found_comma and last_tok_type != .new_keyword) {
                     return false;
                 }
-                self.advance();
             },
-            else => {
-                self.advance();
-            },
+            else => {},
         }
+
+        last_tok_type = tok.type;
+        offset += 1;
     }
-    
-    self.tokens.index = checkpoint;
-    return is_likely_array_init or found_comma;
+
+    return found_comma;
 }
 
 fn isTypeKeyword(self: *Parser) bool {

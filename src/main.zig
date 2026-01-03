@@ -3273,9 +3273,9 @@ test "anonymous_class_only_fields" {
         \\            Type(String)
         \\            PublicFieldDecl(name)
         \\              Literal(test)
-        ;
-        try testParse(javaSource, expected);
-        }
+    ;
+    try testParse(javaSource, expected);
+}
 
 test "array_initialization_with_size" {
     const javaSource =
@@ -3425,18 +3425,18 @@ test "array_initializer_empty" {
     try testParse(javaSource, expected);
 }
 
-        // Array field initialization with {} syntax currently not supported
-        // (parser confuses {} with code blocks)
+// Array field initialization with {} syntax currently not supported
+// (parser confuses {} with code blocks)
 
-        test "multi_dimensional_array_access" {
-        const javaSource =
+test "multi_dimensional_array_access" {
+    const javaSource =
         \\public class ArrayTest {
         \\    public void test() {
         \\        int value = matrix[0][1];
         \\    }
         \\}
-        ;
-        const expected =
+    ;
+    const expected =
         \\PublicClassDecl(ArrayTest)
         \\  Type(void)
         \\  PublicMethodDecl(test)
@@ -3450,33 +3450,55 @@ test "array_initializer_empty" {
         \\          Literal(0)
         \\        ArrayAccess([)
         \\          Literal(1)
-        ;
-        try testParse(javaSource, expected);
-        }
+    ;
+    try testParse(javaSource, expected);
+}
 
-        test "array_declaration_in_parameters" {
-            const javaSource =
-                \\public class ArrayTest {
-                \\    public void process(String[] args, int[] values) {
-                \\    }
-                \\}
-            ;
-            const expected =
-                \\PublicClassDecl(ArrayTest)
-                \\  Type(void)
-                \\  PublicMethodDecl(process)
-                \\    Parameter(_)
-                \\      ArrayType(String)
-                \\      LocalVariableDeclaration(args)
-                \\    Parameter(_)
-                \\      ArrayType(int)
-                \\      LocalVariableDeclaration(values)
-                \\    Block({)
-            ;
-            try testParse(javaSource, expected);
-        }
+test "array_declaration_in_parameters" {
+    const javaSource =
+        \\public class ArrayTest {
+        \\    public void process(String[] args, int[] values) {
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(ArrayTest)
+        \\  Type(void)
+        \\  PublicMethodDecl(process)
+        \\    Parameter(_)
+        \\      ArrayType(String)
+        \\      LocalVariableDeclaration(args)
+        \\    Parameter(_)
+        \\      ArrayType(int)
+        \\      LocalVariableDeclaration(values)
+        \\    Block({)
+    ;
+    try testParse(javaSource, expected);
+}
 
-        const std = @import("std");
+test "array_with_new_and_anonymous_class" {
+    const javaSource =
+        \\public class Main {
+        \\    void test() {
+        \\        Rule[] rules = new Rule[] {
+        \\            new Rule(new Handler() {
+        \\                public void run() {
+        \\                }
+        \\            })
+        \\        };
+        \\    }
+        \\}
+    ;
+    const expected = "";
+    _ = expected;
+    const gpa = std.testing.allocator;
+    var string_table = StringTable.init(gpa);
+    defer string_table.deinit();
+    var ast = try Parser.parse(javaSource, &string_table, gpa, "test");
+    defer ast.deinit();
+}
+
+const std = @import("std");
 const StringTable = @import("StringTable.zig");
 const Tokenizer = @import("Tokenizer.zig");
 const Parser = @import("Parser.zig");
