@@ -10,16 +10,18 @@ const NodeIndex = Ast.NodeIndex;
 const Parser = @This();
 const assert = std.debug.assert;
 
+file_name: []const u8,
 gpa: std.mem.Allocator,
 tokens: TokenList,
 strings: *StringTable,
 ast: Ast,
-fuel: u8,
+fuel: u16,
 
 pub fn parse(
     buf: [:0]const u8,
     string_table: *StringTable,
     gpa: std.mem.Allocator,
+    file_name: []const u8,
 ) !Ast {
     var tokens = try Tokenizer.tokenize(buf, string_table, gpa);
     defer tokens.tokens.deinit(gpa);
@@ -28,7 +30,8 @@ pub fn parse(
         .strings = string_table,
         .tokens = tokens,
         .ast = Ast.init(gpa, string_table),
-        .fuel = 255,
+        .fuel = 65535,
+        .file_name = file_name,
     };
     parser.parseFile();
     return parser.ast;
@@ -37,7 +40,18 @@ pub fn parse(
 fn peek(self: *Parser) Token {
     if (self.fuel == 0) {
         const t = self.tokens.peek();
-        std.debug.panic("out of fuel. Stopped on token: {s}({s})\n", .{ @tagName(t.type), self.strings.toSlice(t.str) });
+        std.debug.panic("out of fuel. Stopped on token: {s}({s}) in file {s}\nOffset:{d}\nContext:{s} {s} {s} {s} {s} {s}\n", .{
+            @tagName(t.type),
+            self.strings.toSlice(t.str),
+            self.file_name,
+            self.tokens.peek().offset,
+            self.strings.toSlice(self.tokens.peekLeft(1).str),
+            self.strings.toSlice(t.str),
+            self.strings.toSlice(self.tokens.peekRight(1).str),
+            self.strings.toSlice(self.tokens.peekRight(2).str),
+            self.strings.toSlice(self.tokens.peekRight(3).str),
+            self.strings.toSlice(self.tokens.peekRight(4).str),
+        });
     }
     self.fuel -= 1;
     return self.tokens.peek();
@@ -155,6 +169,93 @@ fn parseImportDecl(self: *Parser) void {
     self.expectToken(.semicolon);
 }
 
+fn parseAnnotation(self: *Parser) void {
+    self.expectToken(.at);
+    const annotation_tok = self.consumeToken(.identifier) orelse return;
+    const annotation_node = self.openParent(.Annotation, annotation_tok.str, @intCast(annotation_tok.offset));
+
+    // Check for annotation arguments
+    if (self.matchToken(.lparen)) {
+        self.advance();
+
+        if (!self.matchToken(.rparen)) {
+            // Parse annotation arguments (could be values or key=value pairs)
+            self.parseAnnotationArgument();
+
+            while (self.consumeToken(.comma) != null) {
+                self.parseAnnotationArgument();
+            }
+        }
+
+        self.expectToken(.rparen);
+    }
+
+    self.closeParent(annotation_node, self.ast.last());
+}
+
+fn parseAnnotationArgument(self: *Parser) void {
+    // Check for named argument (key=value)
+    if (self.matchToken(.identifier)) {
+        const checkpoint = self.tokens.index;
+        _ = self.consumeToken(.identifier).?;
+
+        if (self.matchToken(.equal)) {
+            self.advance();
+            self.parseAnnotationValue();
+        } else {
+            // It's just a value, reset and parse as such
+            self.tokens.index = checkpoint;
+            self.parseAnnotationValue();
+        }
+    } else {
+        self.parseAnnotationValue();
+    }
+}
+
+fn parseAnnotationValue(self: *Parser) void {
+    const tok = self.peek();
+    if (tok.type == .eof) return;
+
+    switch (tok.type) {
+        .number, .number_long, .number_double, .number_float => {
+            self.advance();
+            self.addSibling(.Literal, tok.str, @intCast(tok.offset));
+        },
+        .doublequote => {
+            self.advance();
+            if (self.matchToken(.string_literal)) {
+                const str_tok = self.peek();
+                self.addSibling(.Literal, str_tok.str, @intCast(str_tok.offset));
+                self.advance();
+            }
+        },
+        .string_literal => {
+            self.addSibling(.Literal, tok.str, @intCast(tok.offset));
+            self.advance();
+        },
+        .bool_literal_true, .bool_literal_false => {
+            self.advance();
+            self.addSibling(.Literal, tok.str, @intCast(tok.offset));
+        },
+        .identifier => {
+            self.advance();
+            self.addSibling(.Identifier, tok.str, @intCast(tok.offset));
+        },
+        .lbracket => {
+            // Array literal in annotation
+            self.advance();
+            while (!self.matchToken(.rbracket) and self.peek().type != .eof) {
+                self.parseAnnotationValue();
+                if (self.peek().type != .rbracket) {
+                    _ = self.consumeToken(.comma);
+                }
+            }
+            self.expectToken(.rbracket);
+        },
+        else => {},
+    }
+}
+
 fn parseTypeDeclaration(self: *Parser) void {
     const mods = self.collectModifiers();
 
@@ -176,33 +277,44 @@ fn parseClassDeclaration(self: *Parser, mods: Modifiers) void {
     const class_node = self.openParent(tag, name_tok.str, @intCast(name_tok.offset));
 
     // Optional: extends clause
-    if (self.consumeToken(.extends_keyword) != null) {
-        self.parseQualifiedName();
+    if (self.consumeToken(.extends_keyword)) |extends_tok| {
+        const extends_node = self.openParent(.Extends, extends_tok.str, @intCast(extends_tok.offset));
+        self.parseQualifiedNameWithGenerics();
+        self.closeParent(extends_node, self.ast.last());
     }
 
     // Optional: implements clause
-    if (self.consumeToken(.implements_keyword) != null) {
-        self.parseQualifiedName();
+    if (self.consumeToken(.implements_keyword)) |implements_tok| {
+        const implements_node = self.openParent(.Implements, implements_tok.str, @intCast(implements_tok.offset));
+        self.parseQualifiedNameWithGenerics();
         while (self.consumeToken(.comma) != null) {
-            self.parseQualifiedName();
+            self.parseQualifiedNameWithGenerics();
         }
+        self.closeParent(implements_node, self.ast.last());
     }
 
     self.parseClassBody();
     self.closeParent(class_node, self.ast.last());
 }
 
-fn parseClassBody(self: *Parser) void {
-    self.expectToken(.lcurly);
-
+fn parseClassMembers(self: *Parser) void {
     while (!self.matchToken(.rcurly) and self.peek().type != .eof) {
         self.parseClassMember();
     }
+}
 
+fn parseClassBody(self: *Parser) void {
+    self.expectToken(.lcurly);
+    self.parseClassMembers();
     self.expectToken(.rcurly);
 }
 
 fn parseClassMember(self: *Parser) void {
+    // Parse annotations first
+    while (self.matchToken(.at)) {
+        self.parseAnnotation();
+    }
+
     const mods = self.collectModifiers();
 
     // Check for nested type declarations
@@ -221,32 +333,38 @@ fn parseClassMember(self: *Parser) void {
     if (self.matchToken(.identifier)) {
         const checkpoint = self.tokens.index;
         const identifier = self.consumeToken(.identifier).?;
-        
+
         if (self.matchToken(.lparen)) {
             // This is a constructor
             const method_tag = mods.getMethodTag();
             const method_node = self.openParent(method_tag, identifier.str, @intCast(identifier.offset));
-            
+
             self.parseParameterList();
-            
+
+            // Handle throws clause
+            if (self.matchToken(.throws_keyword)) {
+                self.parseThrowsClause();
+            }
+
             // Method body or semicolon (abstract/interface methods)
             if (self.matchToken(.lcurly)) {
                 self.parseBlock();
             } else {
                 self.expectToken(.semicolon);
             }
-            
+
             self.closeParent(method_node, self.ast.last());
             return;
         }
-        
+
         // Not a constructor, reset and parse as type + member
         self.tokens.index = checkpoint;
     }
 
     // Parse return type (or field type)
     self.parseType();
-    if (self.ast.getTag(self.ast.last()) != .Type) {
+    const return_type_tag = self.ast.getTag(self.ast.last());
+    if (return_type_tag != .Type and return_type_tag != .ArrayType) {
         return;
     }
 
@@ -260,6 +378,11 @@ fn parseClassMember(self: *Parser) void {
 
         self.parseParameterList();
 
+        // Handle throws clause
+        if (self.matchToken(.throws_keyword)) {
+            self.parseThrowsClause();
+        }
+
         // Method body or semicolon (abstract/interface methods)
         if (self.matchToken(.lcurly)) {
             self.parseBlock();
@@ -269,18 +392,65 @@ fn parseClassMember(self: *Parser) void {
 
         self.closeParent(method_node, self.ast.last());
     } else {
-        // Field declaration
-        const field_tag = mods.getFieldTag();
-        const field_node = self.openParent(field_tag, name_tok.str, @intCast(name_tok.offset));
+        // Field declaration(s) - can have multiple comma-separated fields with same type
+        // The type has already been parsed above
+        var current_field_tok = name_tok;
+        loop: while (true) {
+            const field_tag = mods.getFieldTag();
+            const field_node = self.openParent(field_tag, current_field_tok.str, @intCast(current_field_tok.offset));
 
-        // Optional initializer
-        if (self.consumeToken(.equal) != null) {
-            self.parseExpression();
+            // Optional initializer
+            if (self.consumeToken(.equal) != null) {
+                self.parseExpression();
+            }
+
+            self.closeParent(field_node, self.ast.last());
+
+            // Check for comma (multiple declarations with same type)
+            if (self.consumeToken(.comma) != null) {
+                // Parse next field name - need to re-add the type for each field
+                if (self.consumeToken(.identifier)) |next_name_tok| {
+                    // Re-parse the same type for the next field
+                    self.parseType();
+                    current_field_tok = next_name_tok;
+                    continue :loop;
+                }
+            }
+
+            // No more fields
+            break;
         }
 
         self.expectToken(.semicolon);
-        self.closeParent(field_node, self.ast.last());
     }
+}
+
+fn parseThrowsClause(self: *Parser) void {
+    if (!self.matchToken(.throws_keyword)) return;
+
+    const throws_tok = self.consumeToken(.throws_keyword).?;
+    const throws_node = self.openParent(.Throws, throws_tok.str, @intCast(throws_tok.offset));
+
+    // Parse exception types separated by commas
+    while (true) {
+        if (self.consumeToken(.identifier)) |exc_tok| {
+            self.addSibling(.Identifier, exc_tok.str, @intCast(exc_tok.offset));
+
+            // Handle qualified exception names (e.g., java.io.IOException)
+            while (self.matchToken(.dot)) {
+                self.advance();
+                if (self.consumeToken(.identifier)) |part| {
+                    self.addSibling(.Identifier, part.str, @intCast(part.offset));
+                }
+            }
+        }
+
+        if (self.consumeToken(.comma) == null) {
+            break;
+        }
+    }
+
+    self.closeParent(throws_node, self.ast.last());
 }
 
 fn parseParameterList(self: *Parser) void {
@@ -289,23 +459,34 @@ fn parseParameterList(self: *Parser) void {
     var param_count: u32 = 0;
 
     while (!self.matchToken(.rparen) and self.peek().type != .eof) {
+        const param_tok = self.peek();
+        const param_node = self.openParent(.Parameter, .empty, @intCast(param_tok.offset));
+
+        // Skip parameter modifiers (final, etc)
+        while (self.matchToken(.final_keyword) or self.matchToken(.volatile_keyword)) {
+            self.advance();
+        }
+
         // Parse parameter type
         self.parseType();
-        if (self.ast.getTag(self.ast.last()) != .Type) {
+        const last_tag = self.ast.getTag(self.ast.last());
+        if (last_tag != .Type and last_tag != .ArrayType) {
             break;
         }
 
         // Parse parameter name
-        if (self.consumeToken(.identifier)) |param_tok| {
-            self.addSibling(.Parameter, param_tok.str, @intCast(param_tok.offset));
+        if (self.consumeToken(.identifier)) |name_tok| {
+            self.addSibling(.LocalVariableDeclaration, name_tok.str, @intCast(name_tok.offset));
             param_count += 1;
         }
 
-        // Handle varargs
+        // Handle array dimensions
         while (self.matchToken(.lbracket)) {
             self.advance();
             self.expectToken(.rbracket);
         }
+
+        self.closeParent(param_node, self.ast.last());
 
         if (self.consumeToken(.comma) == null) break;
     }
@@ -485,7 +666,30 @@ fn parseEnhancedForStatement(self: *Parser, for_tok: Token) void {
 
 fn parseInitializer(self: *Parser) void {
     // Check if this is a variable declaration or expression
-    if (self.peek().isTypeOrIdentifier() and self.peekRight(1).isTypeOrIdentifier()) {
+    // Need to check for type followed by identifier (or type followed by [] and then identifier)
+    var is_declaration = false;
+    
+    if (self.peek().isTypeOrIdentifier()) {
+        const next_tok = self.peekRight(1);
+        // Check: type identifier, or type [] identifier, or type [] [] identifier, etc.
+        if (next_tok.type == .lbracket) {
+            // Look further ahead for an identifier after the brackets
+            var lookahead: usize = 1;
+            while (lookahead < 10 and self.peekRight(lookahead).type == .lbracket) {
+                lookahead += 2; // skip [ and ]
+                if (self.peekRight(lookahead).type != .rbracket) break;
+                lookahead += 1;
+            }
+            // Check if we found an identifier after the brackets
+            if (self.peekRight(lookahead).type == .identifier) {
+                is_declaration = true;
+            }
+        } else if (next_tok.isTypeOrIdentifier()) {
+            is_declaration = true;
+        }
+    }
+    
+    if (is_declaration) {
         // Local variable declaration
         const stmt_node = self.openParent(.Statement, .empty, @intCast(self.peek().offset));
         self.parseType();
@@ -593,7 +797,7 @@ fn parseTryStatement(self: *Parser) void {
 
         self.expectToken(.lparen);
         self.parseType();
-        
+
         if (self.consumeToken(.identifier)) |param_tok| {
             self.addSibling(.Parameter, param_tok.str, @intCast(param_tok.offset));
         }
@@ -625,10 +829,72 @@ fn parseSynchronizedStatement(self: *Parser) void {
     self.closeParent(sync_node, self.ast.last());
 }
 
+fn looksLikeTypeDeclaration(self: *Parser) bool {
+    // Check if tokens ahead look like a type declaration
+    // Handles: Type id, Type<> id, Type.Type<> id, Type[] id, etc.
+    if (!self.peek().isTypeOrIdentifier()) {
+        return false;
+    }
+
+    var offset: usize = 1;
+
+    // Skip past qualified names (java.util.List)
+    while (offset < 10) {
+        const tok = self.peekRight(offset);
+        if (tok.type == .dot) {
+            offset += 1;
+            if (offset < 10 and self.peekRight(offset).isTypeOrIdentifier()) {
+                offset += 1;
+            } else {
+                return false;
+            }
+        } else {
+            break;
+        }
+    }
+
+    // Now check what comes next: < (generic), [ (array), or identifier (variable name)
+    if (offset < 10) {
+        const tok = self.peekRight(offset);
+        
+        // Handle generics: Type<...>
+        if (tok.type == .lessthan) {
+            return true; // Generic type with variable declaration
+        }
+        
+        // Handle arrays: Type[] or Type[][] etc.
+        if (tok.type == .lbracket) {
+            // Skip past array brackets
+            var arr_offset = offset;
+            while (arr_offset < 10 and self.peekRight(arr_offset).type == .lbracket) {
+                arr_offset += 1;
+                if (arr_offset < 10 and self.peekRight(arr_offset).type == .rbracket) {
+                    arr_offset += 1;
+                } else {
+                    return false; // Malformed array
+                }
+            }
+            // Check for identifier after the brackets
+            if (arr_offset < 10 and self.peekRight(arr_offset).isTypeOrIdentifier()) {
+                return true;
+            }
+            return false;
+        }
+        
+        // Direct identifier after type (no generics or arrays)
+        if (tok.isTypeOrIdentifier()) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 fn parseAssignment(self: *Parser) void {
     // Check if this looks like a local variable declaration
     // (type followed by identifier, but NOT a function call like foo())
-    if (self.peek().isTypeOrIdentifier() and self.peekRight(1).isTypeOrIdentifier()) {
+    // Also check for generics: Type<...> identifier
+    if (self.looksLikeTypeDeclaration()) {
 
         // Open Statement node for the entire variable declaration
         const expr_node = self.openParent(.Statement, .empty, @intCast(self.peek().offset));
@@ -643,7 +909,28 @@ fn parseAssignment(self: *Parser) void {
 
         // Optional initializer - parse the full expression (including assignment)
         if (self.matchToken(.equal)) {
-            self.parseExpression();
+            self.advance(); // consume =
+            // Add BinaryOp for the assignment
+            self.addSibling(.BinaryOp, self.tokens.tokens.items[self.tokens.index - 1].str, @intCast(self.tokens.tokens.items[self.tokens.index - 1].offset));
+            
+            // Check if this is an array initializer {1, 2, 3}
+            if (self.matchToken(.lcurly)) {
+                const init_node = self.openParent(.ArrayInitializer, StringHandle.empty, @intCast(self.peek().offset));
+                self.advance(); // consume {
+                // Parse array elements
+                if (!self.matchToken(.rcurly)) {
+                    self.parseExpression();
+                    while (self.matchToken(.comma)) {
+                        self.advance();
+                        if (self.matchToken(.rcurly)) break; // trailing comma
+                        self.parseExpression();
+                    }
+                }
+                self.expectToken(.rcurly);
+                self.closeParent(init_node, self.ast.last());
+            } else {
+                self.parseExpression();
+            }
         }
 
         self.expectToken(.semicolon);
@@ -780,10 +1067,11 @@ fn parseUnaryExpr(self: *Parser) void {
         // Cast expression: (Type) expr
         if (self.peek().isTypeOrIdentifier() and self.peekRight(1).type == .rparen) {
             const cast_type_token = self.peek();
-            self.addSibling(.CastExpression, cast_type_token.str, @intCast(cast_type_token.offset));
+            const cast_node = self.openParent(.CastExpression, cast_type_token.str, @intCast(cast_type_token.offset));
             self.advance();
             self.advance();
             self.parseUnaryExpr();
+            self.closeParent(cast_node, self.ast.last());
             return;
         }
     }
@@ -873,23 +1161,67 @@ fn parsePrimaryExpr(self: *Parser) void {
             self.addSibling(.SuperExpression, tok.str, @intCast(tok.offset));
         },
         .new_keyword => {
-           self.advance();
-           const new_node = self.openParent(.NewExpression, tok.str, @intCast(tok.offset));
+            self.advance();
+            const new_node = self.openParent(.NewExpression, tok.str, @intCast(tok.offset));
 
-           // Parse type
-           self.parseType();
+            // Parse type without consuming array dimensions
+            const type_node_before = self.ast.last();
+            self.parseTypeWithoutArrayDimensions();
+            const type_node_after = self.ast.last();
 
-           if (self.matchToken(.lparen)) {
-               // Constructor call: new Type(args)
-               self.parseArgumentList();
-           } else if (self.matchToken(.lbracket)) {
-               // Array creation: new Type[size]
-               self.advance();
-               self.parseExpression();
-               self.expectToken(.rbracket);
-           }
-           
-           self.closeParent(new_node, self.ast.last());
+            if (self.matchToken(.lparen)) {
+                // Constructor call: new Type(args)
+                self.parseArgumentList();
+            } else if (self.matchToken(.lbracket)) {
+                // Array creation: new Type[size]
+                // Handle array dimensions and convert type to ArrayType
+                while (self.matchToken(.lbracket)) {
+                    self.advance();
+                    // Check if this is just empty brackets (no size) or has a size expression
+                    if (!self.matchToken(.rbracket)) {
+                        self.parseExpression();
+                    }
+                    self.expectToken(.rbracket);
+                }
+                // Convert the Type node to ArrayType (it was just added by parseTypeWithoutArrayDimensions)
+                if (@intFromEnum(type_node_before) < @intFromEnum(type_node_after)) {
+                    const type_node_idx = @intFromEnum(type_node_after);
+                    const type_tag = self.ast.nodes.items(.tag)[type_node_idx];
+                    if (type_tag == .Type or type_tag == .GenericType) {
+                        self.ast.nodes.items(.tag)[type_node_idx] = .ArrayType;
+                    }
+                }
+            }
+
+            // Check for array initializer or anonymous class body
+            if (self.matchToken(.lcurly)) {
+                if (self.isArrayInitializerBlock()) {
+                    // Parse array initializer: new Type[] { expr, expr, ... }
+                    const init_node = self.openParent(.ArrayInitializer, StringHandle.empty, @intCast(self.peek().offset));
+                    self.expectToken(.lcurly);
+                    
+                    if (!self.matchToken(.rcurly)) {
+                        self.parseExpression();
+                        while (self.matchToken(.comma)) {
+                            self.advance();
+                            if (self.matchToken(.rcurly)) break; // trailing comma
+                            self.parseExpression();
+                        }
+                    }
+                    
+                    self.expectToken(.rcurly);
+                    self.closeParent(init_node, self.ast.last());
+                } else {
+                    // Parse anonymous class body
+                    const anon_node = self.openParent(.AnonymousClass, StringHandle.empty, @intCast(self.peek().offset));
+                    self.expectToken(.lcurly);
+                    self.parseClassMembers();
+                    self.expectToken(.rcurly);
+                    self.closeParent(anon_node, self.ast.last());
+                }
+            }
+
+            self.closeParent(new_node, self.ast.last());
         },
         .lparen => {
             // Parenthesized expression
@@ -930,6 +1262,96 @@ fn parseArgumentList(self: *Parser) void {
     self.expectToken(.rparen);
 }
 
+/// Parse type without consuming array dimension brackets
+/// Used for new expressions where we need to handle [size] separately
+fn parseTypeWithoutArrayDimensions(self: *Parser) void {
+    var type_str: ?StringHandle = null;
+    var type_offset: u32 = 0;
+
+    if (self.isTypeKeyword()) {
+        const tok = self.peek();
+        type_str = tok.str;
+        type_offset = @intCast(tok.offset);
+        self.advance();
+    } else if (self.matchToken(.identifier)) {
+        // Reference type (could be qualified)
+        const first = self.consumeToken(.identifier).?;
+        type_str = first.str;
+        type_offset = @intCast(first.offset);
+
+        // Handle qualified types like java.util.List
+        while (self.matchToken(.dot)) {
+            self.advance();
+            if (self.matchToken(.identifier)) {
+                const last = self.consumeToken(.identifier).?;
+                type_str = last.str;
+                type_offset = @intCast(last.offset);
+            }
+        }
+    } else if (self.matchToken(.void_keyword)) {
+        const tok = self.consumeToken(.void_keyword).?;
+        type_str = tok.str;
+        type_offset = @intCast(tok.offset);
+    } else {
+        return;
+    }
+
+    // Handle generic type parameters <...>
+    if (self.matchToken(.lessthan)) {
+        const generic_node = self.openParent(.GenericType, type_str orelse .empty, type_offset);
+
+        self.advance();
+        // Parse generic type parameters
+        var depth: u32 = 1;
+        var last_type_str: ?StringHandle = null;
+        var last_type_offset: u32 = 0;
+
+        while (depth > 0 and self.peek().type != .eof) {
+            const tok_type = self.peek().type;
+            const tok = self.peek();
+
+            // Parse type parameters as identifiers/types
+            if (tok_type == .identifier) {
+                // Track the last identifier (in case of qualified names)
+                last_type_str = tok.str;
+                last_type_offset = @intCast(tok.offset);
+                self.advance();
+            } else if (tok_type == .dot) {
+                // Skip dots in qualified names within generics
+                self.advance();
+            } else if (tok_type == .comma) {
+                // Comma signals end of this type parameter
+                if (last_type_str) |str| {
+                    self.addSibling(.Type, str, last_type_offset);
+                    last_type_str = null;
+                }
+                self.advance();
+            } else if (tok_type == .lessthan) {
+                depth += 1;
+                self.advance();
+            } else if (tok_type == .greaterthan) {
+                depth -= 1;
+                if (depth == 0) {
+                    // Add the last type parameter before closing
+                    if (last_type_str) |str| {
+                        self.addSibling(.Type, str, last_type_offset);
+                    }
+                    self.advance();
+                    break;
+                }
+                self.advance();
+            } else {
+                self.advance();
+            }
+        }
+
+        self.closeParent(generic_node, self.ast.last());
+    } else if (type_str) |str| {
+        self.addSibling(.Type, str, type_offset);
+    }
+    // Note: Do NOT consume array brackets here - let caller handle them
+}
+
 fn parseType(self: *Parser) void {
     var type_str: ?StringHandle = null;
     var type_offset: u32 = 0;
@@ -948,7 +1370,11 @@ fn parseType(self: *Parser) void {
         // Handle qualified types like java.util.List
         while (self.matchToken(.dot)) {
             self.advance();
-            self.expectToken(.identifier);
+            if (self.matchToken(.identifier)) {
+                const last = self.consumeToken(.identifier).?;
+                type_str = last.str;
+                type_offset = @intCast(last.offset);
+            }
         }
     } else if (self.matchToken(.void_keyword)) {
         const tok = self.consumeToken(.void_keyword).?;
@@ -958,14 +1384,74 @@ fn parseType(self: *Parser) void {
         return;
     }
 
-    // Handle array brackets
-    while (self.matchToken(.lbracket)) {
+    // Handle generic type parameters <...>
+    if (self.matchToken(.lessthan)) {
+        const generic_node = self.openParent(.GenericType, type_str orelse .empty, type_offset);
+
         self.advance();
-        self.expectToken(.rbracket);
+        // Parse generic type parameters
+        var depth: u32 = 1;
+        var last_type_str: ?StringHandle = null;
+        var last_type_offset: u32 = 0;
+
+        while (depth > 0 and self.peek().type != .eof) {
+            const tok_type = self.peek().type;
+            const tok = self.peek();
+
+            // Parse type parameters as identifiers/types
+            if (tok_type == .identifier) {
+                // Track the last identifier (in case of qualified names)
+                last_type_str = tok.str;
+                last_type_offset = @intCast(tok.offset);
+                self.advance();
+            } else if (tok_type == .dot) {
+                // Skip dots in qualified names within generics
+                self.advance();
+            } else if (tok_type == .comma) {
+                // Comma signals end of this type parameter
+                if (last_type_str) |str| {
+                    self.addSibling(.Type, str, last_type_offset);
+                    last_type_str = null;
+                }
+                self.advance();
+            } else if (tok_type == .lessthan) {
+                depth += 1;
+                self.advance();
+            } else if (tok_type == .greaterthan) {
+                depth -= 1;
+                if (depth == 0) {
+                    // Add the last type parameter before closing
+                    if (last_type_str) |str| {
+                        self.addSibling(.Type, str, last_type_offset);
+                    }
+                    self.advance();
+                    break;
+                }
+                self.advance();
+            } else {
+                self.advance();
+            }
+        }
+
+        self.closeParent(generic_node, self.ast.last());
+    } else if (type_str) |str| {
+        self.addSibling(.Type, str, type_offset);
     }
 
-    if (type_str) |str| {
-        self.addSibling(.Type, str, type_offset);
+    // Handle array brackets - change Type to ArrayType if present
+    if (self.peek().type == .lbracket) {
+        while (self.peek().type == .lbracket) {
+            self.advance();
+            self.expectToken(.rbracket);
+        }
+        // Change the last node tag from Type to ArrayType
+        if (self.ast.nodes.len > 0) {
+            const last_node_idx = @intFromEnum(self.ast.last());
+            const last_tag = self.ast.nodes.items(.tag)[last_node_idx];
+            if (last_tag == .Type) {
+                self.ast.nodes.items(.tag)[last_node_idx] = .ArrayType;
+            }
+        }
     }
 }
 
@@ -977,11 +1463,13 @@ fn parseInterfaceDeclaration(self: *Parser, mods: Modifiers) void {
     const iface_node = self.openParent(tag, name_tok.str, @intCast(name_tok.offset));
 
     // Optional: extends clause (interfaces can extend multiple interfaces)
-    if (self.consumeToken(.extends_keyword) != null) {
+    if (self.consumeToken(.extends_keyword)) |extends_tok| {
+        const extends_node = self.openParent(.Extends, extends_tok.str, @intCast(extends_tok.offset));
         self.parseQualifiedName();
         while (self.consumeToken(.comma) != null) {
             self.parseQualifiedName();
         }
+        self.closeParent(extends_node, self.ast.last());
     }
 
     self.parseClassBody();
@@ -996,11 +1484,13 @@ fn parseEnumDeclaration(self: *Parser, mods: Modifiers) void {
     const enum_node = self.openParent(tag, name_tok.str, @intCast(name_tok.offset));
 
     // Optional: implements clause
-    if (self.consumeToken(.implements_keyword) != null) {
+    if (self.consumeToken(.implements_keyword)) |implements_tok| {
+        const implements_node = self.openParent(.Implements, implements_tok.str, @intCast(implements_tok.offset));
         self.parseQualifiedName();
         while (self.consumeToken(.comma) != null) {
             self.parseQualifiedName();
         }
+        self.closeParent(implements_node, self.ast.last());
     }
 
     self.expectToken(.lcurly);
@@ -1121,6 +1611,105 @@ fn collectModifiers(self: *Parser) Modifiers {
     return mods;
 }
 
+/// Lookahead to determine if a brace block is an array initializer or anonymous class body.
+/// Array initializer: new int[] { 1, 2, 3 }
+/// Anonymous class: new Type() { @Override void method() {} }
+/// Key difference: array initializers contain expressions separated by commas/closing brace.
+/// Anonymous classes contain member declarations (which may have modifiers/types).
+fn isArrayInitializerBlock(self: *Parser) bool {
+    // Save current position
+    const checkpoint = self.tokens.index;
+    
+    // We're at '{'
+    if (!self.matchToken(.lcurly)) {
+        return false;
+    }
+    self.advance();
+    
+    // Empty braces {} - could be either, but treat as array initializer (empty array)
+    if (self.matchToken(.rcurly)) {
+        self.tokens.index = checkpoint;
+        return true;
+    }
+    
+    // Look for patterns that indicate array initializer vs class member
+    // Array initializers: start with expression-like tokens or arrays/objects
+    // Class members: start with modifiers (public, private, etc.) or keywords
+    
+    const first_tok = self.peek();
+    
+    // Tokens that unambiguously indicate class member declarations
+    const is_modifier = switch (first_tok.type) {
+        .public_keyword, .private_keyword, .protected_keyword,
+        .static_keyword, .final_keyword, .abstract_keyword,
+        .synchronized_keyword, .volatile_keyword, .transient_keyword,
+        .strictfp_keyword, .native_keyword,
+        .default_keyword => true,
+        else => false,
+    };
+    
+    if (is_modifier) {
+        self.tokens.index = checkpoint;
+        return false;
+    }
+    
+    // Check if it looks like an annotation (indicating class member)
+    if (first_tok.type == .at) {
+        self.tokens.index = checkpoint;
+        return false;
+    }
+    
+    // Scan a bit ahead to look for patterns
+    // Array initializers: primitive/identifier followed by comma, closing brace, or another expression
+    // Class members: type keyword followed by identifier and (parentheses or equals)
+    
+    var depth: u32 = 1;
+    var is_likely_array_init = false;
+    var found_comma = false;
+    var token_count: u32 = 0;
+    
+    while (depth > 0 and self.tokens.index < self.tokens.tokens.items.len and token_count < 20) {
+        const tok = self.peek();
+        token_count += 1;
+        
+        switch (tok.type) {
+            .lcurly => {
+                depth += 1;
+                self.advance();
+            },
+            .rcurly => {
+                depth -= 1;
+                if (depth == 0) {
+                    // Reached end of block
+                    break;
+                }
+                self.advance();
+            },
+            .comma => {
+                // Comma strongly suggests array initializer
+                found_comma = true;
+                is_likely_array_init = true;
+                self.advance();
+            },
+            .lparen => {
+                // Parentheses could indicate method (class member) or constructor call
+                // For now, if we see ( without prior comma, lean toward class member
+                if (!found_comma) {
+                    self.tokens.index = checkpoint;
+                    return false;
+                }
+                self.advance();
+            },
+            else => {
+                self.advance();
+            },
+        }
+    }
+    
+    self.tokens.index = checkpoint;
+    return is_likely_array_init or found_comma;
+}
+
 fn isTypeKeyword(self: *Parser) bool {
     const tok = self.peek();
     return switch (tok.type) {
@@ -1155,11 +1744,85 @@ fn parseQualifiedName(self: *Parser) void {
     return;
 }
 
-fn getNodeText(ast: *Ast.Ast, node_idx: usize) []const u8 {
-    const handle = ast.nodes.items(.text)[node_idx];
-    const bytes = ast.string_table.string_bytes.items;
-    const start = handle.x;
-    var end = start;
-    while (end < bytes.len and bytes[end] != 0) : (end += 1) {}
-    return bytes[start..end];
+/// Parse qualified name with optional generic type parameters
+/// Example: java.util.HashMap<String, Integer>
+fn parseQualifiedNameWithGenerics(self: *Parser) void {
+    const first = self.consumeToken(.identifier) orelse return;
+    self.addSibling(.Identifier, first.str, @intCast(first.offset));
+    var last_ident = first;
+    var last_offset: u32 = @intCast(first.offset);
+
+    while (self.matchToken(.dot)) {
+        self.advance();
+        if (self.consumeToken(.identifier)) |ident| {
+            self.addSibling(.Identifier, ident.str, @intCast(ident.offset));
+            last_ident = ident;
+            last_offset = @intCast(ident.offset);
+        } else if (self.consumeToken(.star)) |star| {
+            self.addSibling(.Identifier, star.str, @intCast(star.offset));
+            break;
+        } else {
+            break;
+        }
+    }
+
+    // Check for generic type parameters <...>
+    if (self.matchToken(.lessthan)) {
+        // We need to convert the last Identifier to a GenericType
+        const last_node_idx = @intFromEnum(self.ast.last());
+        const last_tag = self.ast.nodes.items(.tag)[last_node_idx];
+
+        if (last_tag == .Identifier) {
+            // Change last Identifier to be the parent of a GenericType
+            self.ast.nodes.items(.tag)[last_node_idx] = .GenericType;
+            const generic_parent = @as(NodeIndex, @enumFromInt(last_node_idx));
+
+            self.advance();
+            // Parse generic type parameters
+            var depth: u32 = 1;
+            var last_type_str: ?StringHandle = null;
+            var last_type_offset: u32 = 0;
+
+            while (depth > 0 and self.peek().type != .eof) {
+                const tok_type = self.peek().type;
+                const tok = self.peek();
+
+                // Parse type parameters as identifiers/types
+                if (tok_type == .identifier) {
+                    // Track the last identifier (in case of qualified names)
+                    last_type_str = tok.str;
+                    last_type_offset = @intCast(tok.offset);
+                    self.advance();
+                } else if (tok_type == .dot) {
+                    // Skip dots in qualified names within generics
+                    self.advance();
+                } else if (tok_type == .comma) {
+                    // Comma signals end of this type parameter
+                    if (last_type_str) |str| {
+                        self.addSibling(.Type, str, last_type_offset);
+                        last_type_str = null;
+                    }
+                    self.advance();
+                } else if (tok_type == .lessthan) {
+                    depth += 1;
+                    self.advance();
+                } else if (tok_type == .greaterthan) {
+                    depth -= 1;
+                    if (depth == 0) {
+                        // Add the last type parameter before closing
+                        if (last_type_str) |str| {
+                            self.addSibling(.Type, str, last_type_offset);
+                        }
+                        self.advance();
+                        break;
+                    }
+                    self.advance();
+                } else {
+                    self.advance();
+                }
+            }
+
+            self.closeParent(generic_parent, self.ast.last());
+        }
+    }
 }

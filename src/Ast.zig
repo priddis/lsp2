@@ -181,7 +181,6 @@ pub const Tag = enum(u8) {
     Continue,
     Assert,
     Synchronized,
-    Expression, //Assignment = statement
 
     Statement,
     LocalVariableDeclaration,
@@ -203,9 +202,16 @@ pub const Tag = enum(u8) {
     ThisExpression,
     SuperExpression,
     NewExpression,
+    AnonymousClass,
+    ArrayInitializer,
+    Extends,
+    Implements,
+    Throws,
 
     // Types & Parameters
     Type,
+    ArrayType,
+    GenericType,
     TypeParameter,
     Parameter,
 

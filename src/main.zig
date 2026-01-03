@@ -1,45 +1,48 @@
 pub fn main() !void {
-    var debug_allocator: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .{ .requested_memory_limit = 4000 };
+    //var debug_allocator: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .{ .requested_memory_limit = 4000 };
+    var debug_allocator: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .{};
     const gpa, _ = gpa: {
         break :gpa switch (@import("builtin").mode) {
             .Debug, .ReleaseSafe => .{ debug_allocator.allocator(), true },
             .ReleaseFast, .ReleaseSmall => .{ std.heap.smp_allocator, false },
         };
     };
-    defer std.debug.print("memory requested {d}", .{debug_allocator.total_requested_bytes});
+    defer std.debug.print("memory requested {d}\n", .{debug_allocator.total_requested_bytes});
 
-    const javaSource: [:0]const u8 =
-        \\package com.mp;
-        \\import java.util.ArrayList;
-        \\import java.concurrent;
-        \\
-        \\public class Main {
-        \\
-        \\            public static void main() {
-        \\
-        \\            }
-        \\
-        \\            private Long c = 1L;
-        \\
-        \\            private Integer add(int a, float b) {
-        \\                return a + b + c;
-        \\
-        \\            }
-        \\
-        \\
-        \\}
-    ;
-
-    var string_table = StringTable.init(gpa);
-    var ast = try Parser.parse(javaSource, &string_table, gpa);
-    defer ast.deinit();
-    var stdout_buffer: [1024]u8 = undefined;
-    var stdout = std.fs.File.stdout().writer(&stdout_buffer);
-    try ast.print(&stdout.interface);
+    try iterateDir(gpa, "/var/home/mp/code/openjdk-jdk11/");
     return;
 }
-pub fn mb(comptime bytes: usize) usize {
-    return bytes * 1024 * 1024;
+
+pub fn iterateDir(gpa: std.mem.Allocator, project: []const u8) !void {
+    var project_dir = std.fs.openDirAbsolute(project, .{
+        .iterate = true,
+        .access_sub_paths = true,
+        .no_follow = true,
+    }) catch |err| {
+        std.debug.panic("Could not open dir {s} because of {s}\n", .{ project, @errorName(err) });
+    };
+    defer project_dir.close();
+    var string_table = StringTable.init(gpa);
+    defer string_table.deinit();
+
+    var walker = try project_dir.walk(gpa);
+    while (walker.next() catch |e| std.debug.panic("Error walking {s}\n", .{@errorName(e)})) |entry| {
+        if (entry.kind == .file and
+            entry.basename.len > 5 and
+            std.mem.eql(u8, ".java", entry.basename[entry.basename.len - 5 ..]))
+        {
+            const source_file_text: [:0]const u8 = @ptrCast(entry.dir.readFileAllocOptions(gpa, entry.basename, 100000, null, .@"1", 0) catch |e| std.debug.panic("Could not read file {s} because {s}", .{ entry.path, @errorName(e) }));
+
+            //const uri = try std.mem.concat(gpa, u8, &.{ "file://", project, "/", entry.path }); //TODO, use fs.join function
+            const ast = try Parser.parse(source_file_text, &string_table, gpa, entry.basename);
+            _ = ast;
+        }
+        //if (entry.kind == .directory) {
+        //    const rlpath = try std.fs.path.relative(gpa, project, entry.path);
+        //    const rlpathz = try gpa.dupeZ(u8, rlpath);
+        //    std.debug.print("watching directory {s}\n", .{rlpathz});
+        //}
+    }
 }
 
 fn split_tokenize(buf: []const u8, string_table: *StringTable) !void {
@@ -55,7 +58,7 @@ fn testParseS(input: [:0]const u8, snapshot: Snapshot) !void {
 
     var string_table = StringTable.init(gpa);
     defer string_table.deinit();
-    var ast = try Parser.parse(input, &string_table, gpa);
+    var ast = try Parser.parse(input, &string_table, gpa, "testfile");
     defer ast.deinit();
     try ast.print(&w);
     try snapshot.assertEquals(buf[0..snapshot.expected.len]);
@@ -68,7 +71,7 @@ fn testParse(input: [:0]const u8, expected: []const u8) !void {
 
     var string_table = StringTable.init(gpa);
     defer string_table.deinit();
-    var ast = try Parser.parse(input, &string_table, gpa);
+    var ast = try Parser.parse(input, &string_table, gpa, "src/main.zig");
     defer ast.deinit();
     try ast.print(&w);
     try std.testing.expectEqualStrings(expected, buf[0..expected.len]);
@@ -1080,6 +1083,152 @@ test "for_nested" {
 
 // Phase 3: While Loops
 
+test "annotations_basic" {
+    const javaSource =
+        \\public class Example {
+        \\    @Override
+        \\    public void test() {
+        \\    }
+        \\
+        \\    @Deprecated
+        \\    private int oldMethod() {
+        \\        return 0;
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Example)
+        \\  Annotation(Override)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\  Annotation(Deprecated)
+        \\  Type(int)
+        \\  PrivateMethodDecl(oldMethod)
+        \\    Block({)
+        \\      Return(return)
+        \\        Literal(0)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "annotations_with_args" {
+    const javaSource =
+        \\public class Config {
+        \\    @SuppressWarnings("unchecked")
+        \\    public void process() {
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Config)
+        \\  Annotation(SuppressWarnings)
+        \\    Literal(unchecked)
+        \\  Type(void)
+        \\  PublicMethodDecl(process)
+        \\    Block({)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "comments_single_line" {
+    const javaSource =
+        \\public class Example {
+        \\    // This is a single-line comment
+        \\    public void test() {
+        \\        // Another comment
+        \\        int x = 5; // comment at end of line
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Example)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(x)
+        \\        BinaryOp(=)
+        \\        Literal(5)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "comments_multi_line" {
+    const javaSource =
+        \\public class Example {
+        \\    /* This is a
+        \\       multi-line comment */
+        \\    public void test() {
+        \\        /* comment */ int x = 5;
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Example)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(x)
+        \\        BinaryOp(=)
+        \\        Literal(5)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "array_parameter" {
+    const javaSource =
+        \\public class Main {
+        \\    public static void main(String[] args) {
+        \\        int length = args.length;
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Main)
+        \\  Type(void)
+        \\  PublicStaticMethodDecl(main)
+        \\    Parameter(_)
+        \\      ArrayType(String)
+        \\      LocalVariableDeclaration(args)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(length)
+        \\        BinaryOp(=)
+        \\        Identifier(args)
+        \\        FieldAccess(length)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "multiple_field_declarations" {
+    const javaSource =
+        \\public class MultiField {
+        \\    int a, b;
+        \\    String x, y, z;
+        \\    private boolean flag1, flag2;
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(MultiField)
+        \\  Type(int)
+        \\  DefaultFieldDecl(a)
+        \\  DefaultFieldDecl(b)
+        \\  Type(String)
+        \\  DefaultFieldDecl(x)
+        \\  DefaultFieldDecl(y)
+        \\  DefaultFieldDecl(z)
+        \\  Type(boolean)
+        \\  PrivateFieldDecl(flag1)
+        \\  PrivateFieldDecl(flag2)
+    ;
+    try testParse(javaSource, expected);
+}
+
 test "while_simple" {
     const javaSource =
         \\public class Control {
@@ -1698,102 +1847,102 @@ test "integer_decimal_literals" {
         \\        Literal(1000000)
     ;
     try testParse(javaSource, expected);
-    }
+}
 
-    test "long_literals" {
+test "long_literals" {
     const javaSource =
-       \\public class Literals {
-       \\    public void test() {
-       \\        long a = 1L;
-       \\        long b = 1000l;
-       \\    }
-       \\}
+        \\public class Literals {
+        \\    public void test() {
+        \\        long a = 1L;
+        \\        long b = 1000l;
+        \\    }
+        \\}
     ;
     const expected =
-       \\PublicClassDecl(Literals)
-       \\  Type(void)
-       \\  PublicMethodDecl(test)
-       \\    Block({)
-       \\      Statement(_)
-       \\        Type(long)
-       \\        LocalVariableDeclaration(a)
-       \\        BinaryOp(=)
-       \\        Literal(1L)
-       \\      Statement(_)
-       \\        Type(long)
-       \\        LocalVariableDeclaration(b)
-       \\        BinaryOp(=)
-       \\        Literal(1000l)
+        \\PublicClassDecl(Literals)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(long)
+        \\        LocalVariableDeclaration(a)
+        \\        BinaryOp(=)
+        \\        Literal(1L)
+        \\      Statement(_)
+        \\        Type(long)
+        \\        LocalVariableDeclaration(b)
+        \\        BinaryOp(=)
+        \\        Literal(1000l)
     ;
     try testParse(javaSource, expected);
-    }
+}
 
-    test "float_literals" {
+test "float_literals" {
     const javaSource =
-       \\public class Literals {
-       \\    public void test() {
-       \\        float a = 1.5f;
-       \\        float b = 0.5F;
-       \\        float c = 1e5f;
-       \\    }
-       \\}
+        \\public class Literals {
+        \\    public void test() {
+        \\        float a = 1.5f;
+        \\        float b = 0.5F;
+        \\        float c = 1e5f;
+        \\    }
+        \\}
     ;
     const expected =
-       \\PublicClassDecl(Literals)
-       \\  Type(void)
-       \\  PublicMethodDecl(test)
-       \\    Block({)
-       \\      Statement(_)
-       \\        Type(float)
-       \\        LocalVariableDeclaration(a)
-       \\        BinaryOp(=)
-       \\        Literal(1.5f)
-       \\      Statement(_)
-       \\        Type(float)
-       \\        LocalVariableDeclaration(b)
-       \\        BinaryOp(=)
-       \\        Literal(0.5F)
-       \\      Statement(_)
-       \\        Type(float)
-       \\        LocalVariableDeclaration(c)
-       \\        BinaryOp(=)
-       \\        Literal(1e5f)
+        \\PublicClassDecl(Literals)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(float)
+        \\        LocalVariableDeclaration(a)
+        \\        BinaryOp(=)
+        \\        Literal(1.5f)
+        \\      Statement(_)
+        \\        Type(float)
+        \\        LocalVariableDeclaration(b)
+        \\        BinaryOp(=)
+        \\        Literal(0.5F)
+        \\      Statement(_)
+        \\        Type(float)
+        \\        LocalVariableDeclaration(c)
+        \\        BinaryOp(=)
+        \\        Literal(1e5f)
     ;
     try testParse(javaSource, expected);
-    }
+}
 
-    test "double_literals" {
-        const javaSource =
-            \\public class Literals {
-            \\    public void test() {
-            \\        double a = 1.5;
-            \\        double b = 1.5d;
-            \\        double c = 1.5D;
-            \\    }
-            \\}
-        ;
-        const expected =
-            \\PublicClassDecl(Literals)
-            \\  Type(void)
-            \\  PublicMethodDecl(test)
-            \\    Block({)
-            \\      Statement(_)
-            \\        Type(double)
-            \\        LocalVariableDeclaration(a)
-            \\        BinaryOp(=)
-            \\        Literal(1.5)
-            \\      Statement(_)
-            \\        Type(double)
-            \\        LocalVariableDeclaration(b)
-            \\        BinaryOp(=)
-            \\        Literal(1.5d)
-            \\      Statement(_)
-            \\        Type(double)
-            \\        LocalVariableDeclaration(c)
-            \\        BinaryOp(=)
-            \\        Literal(1.5D)
-        ;
-        try testParse(javaSource, expected);
+test "double_literals" {
+    const javaSource =
+        \\public class Literals {
+        \\    public void test() {
+        \\        double a = 1.5;
+        \\        double b = 1.5d;
+        \\        double c = 1.5D;
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Literals)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(double)
+        \\        LocalVariableDeclaration(a)
+        \\        BinaryOp(=)
+        \\        Literal(1.5)
+        \\      Statement(_)
+        \\        Type(double)
+        \\        LocalVariableDeclaration(b)
+        \\        BinaryOp(=)
+        \\        Literal(1.5d)
+        \\      Statement(_)
+        \\        Type(double)
+        \\        LocalVariableDeclaration(c)
+        \\        BinaryOp(=)
+        \\        Literal(1.5D)
+    ;
+    try testParse(javaSource, expected);
 }
 
 test "string_literals" {
@@ -2048,6 +2197,116 @@ test "instanceof_operator" {
     try testParse(javaSource, expected);
 }
 
+test "type_casting" {
+    const javaSource =
+        \\public class CastingTest {
+        \\    public void test() {
+        \\        Object obj = new String("test");
+        \\        String str = (String) obj;
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(CastingTest)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(Object)
+        \\        LocalVariableDeclaration(obj)
+        \\        BinaryOp(=)
+        \\        NewExpression(new)
+        \\          Type(String)
+        \\          Literal(test)
+        \\      Statement(_)
+        \\        Type(String)
+        \\        LocalVariableDeclaration(str)
+        \\        BinaryOp(=)
+        \\        CastExpression(String)
+        \\          Identifier(obj)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "generics_basic" {
+    const javaSource =
+        \\public class GenericTest {
+        \\    public void test() {
+        \\        List<String> list = new ArrayList<String>();
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(GenericTest)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        GenericType(List)
+        \\          Type(String)
+        \\        LocalVariableDeclaration(list)
+        \\        BinaryOp(=)
+        \\        NewExpression(new)
+        \\          GenericType(ArrayList)
+        \\            Type(String)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "generics_multiple_types" {
+    const javaSource =
+        \\public class MapTest {
+        \\    public void test() {
+        \\        Map<String, Integer> map = new HashMap<String, Integer>();
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(MapTest)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        GenericType(Map)
+        \\          Type(String)
+        \\          Type(Integer)
+        \\        LocalVariableDeclaration(map)
+        \\        BinaryOp(=)
+        \\        NewExpression(new)
+        \\          GenericType(HashMap)
+        \\            Type(String)
+        \\            Type(Integer)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "generics_qualified_names" {
+    const javaSource =
+        \\public class QualifiedGenericTest {
+        \\    public void test() {
+        \\        java.util.Map<String, java.lang.Integer> map = new java.util.HashMap<String, java.lang.Integer>();
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(QualifiedGenericTest)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        GenericType(Map)
+        \\          Type(String)
+        \\          Type(Integer)
+        \\        LocalVariableDeclaration(map)
+        \\        BinaryOp(=)
+        \\        NewExpression(new)
+        \\          GenericType(HashMap)
+        \\            Type(String)
+        \\            Type(Integer)
+    ;
+    try testParse(javaSource, expected);
+}
+
 test "ternary_operator" {
     const javaSource =
         \\public class TernaryTest {
@@ -2178,8 +2437,9 @@ test "this_reference" {
         \\  PrivateFieldDecl(value)
         \\  Type(void)
         \\  PublicMethodDecl(setValue)
-        \\    Type(int)
-        \\    Parameter(value)
+        \\    Parameter(_)
+        \\      Type(int)
+        \\      LocalVariableDeclaration(value)
         \\    Block({)
         \\      Statement(_)
         \\        ThisExpression(this)
@@ -2222,8 +2482,9 @@ test "static_method" {
         \\PublicClassDecl(StaticTest)
         \\  Type(void)
         \\  PublicStaticMethodDecl(main)
-        \\    Type(String)
-        \\    Parameter(args)
+        \\    Parameter(_)
+        \\      ArrayType(String)
+        \\      LocalVariableDeclaration(args)
         \\    Block({)
         \\      Statement(_)
         \\        Identifier(System)
@@ -2247,17 +2508,21 @@ test "method_overloading" {
         \\PublicClassDecl(OverloadTest)
         \\  Type(void)
         \\  PublicMethodDecl(add)
-        \\    Type(int)
-        \\    Parameter(a)
-        \\    Type(int)
-        \\    Parameter(b)
+        \\    Parameter(_)
+        \\      Type(int)
+        \\      LocalVariableDeclaration(a)
+        \\    Parameter(_)
+        \\      Type(int)
+        \\      LocalVariableDeclaration(b)
         \\    Block({)
         \\  Type(void)
         \\  PublicMethodDecl(add)
-        \\    Type(String)
-        \\    Parameter(a)
-        \\    Type(String)
-        \\    Parameter(b)
+        \\    Parameter(_)
+        \\      Type(String)
+        \\      LocalVariableDeclaration(a)
+        \\    Parameter(_)
+        \\      Type(String)
+        \\      LocalVariableDeclaration(b)
         \\    Block({)
     ;
     try testParse(javaSource, expected);
@@ -2277,8 +2542,9 @@ test "enhanced_for_loop" {
         \\PublicClassDecl(EnhancedForTest)
         \\  Type(void)
         \\  PublicMethodDecl(test)
-        \\    Type(int)
-        \\    Parameter(numbers)
+        \\    Parameter(_)
+        \\      ArrayType(int)
+        \\      LocalVariableDeclaration(numbers)
         \\    Block({)
         \\      EnhancedForLoop(for)
         \\        Type(int)
@@ -2294,20 +2560,485 @@ test "enhanced_for_loop" {
     try testParse(javaSource, expected);
 }
 
-// Phase 8: Comprehensive Java Language Support
+test "inheritance_extends" {
+    const javaSource =
+        \\public class Child extends Parent {
+        \\    public void test() {
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Child)
+        \\  Extends(extends)
+        \\    Identifier(Parent)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "inheritance_extends_qualified" {
+    const javaSource =
+        \\public class Child extends com.example.Parent {
+        \\    public void test() {
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Child)
+        \\  Extends(extends)
+        \\    Identifier(com)
+        \\    Identifier(example)
+        \\    Identifier(Parent)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "inheritance_extends_with_generic_field" {
+    const javaSource =
+        \\public class MapImpl extends AbstractMap {
+        \\    private Map<String, Integer> data;
+        \\    public void put(String key, Integer value) {
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(MapImpl)
+        \\  Extends(extends)
+        \\    Identifier(AbstractMap)
+        \\  GenericType(Map)
+        \\    Type(String)
+        \\    Type(Integer)
+        \\  PrivateFieldDecl(data)
+        \\  Type(void)
+        \\  PublicMethodDecl(put)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "inheritance_extends_generic" {
+    const javaSource =
+        \\public class CustomMap extends HashMap<String, Integer> {
+        \\    public void put(String key, Integer value) {
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(CustomMap)
+        \\  Extends(extends)
+        \\    GenericType(HashMap)
+        \\      Type(String)
+        \\      Type(Integer)
+        \\  Type(void)
+        \\  PublicMethodDecl(put)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "interface_implementation" {
+    const javaSource =
+        \\public class MyClass implements Runnable {
+        \\    public void run() {
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(MyClass)
+        \\  Implements(implements)
+        \\    Identifier(Runnable)
+        \\  Type(void)
+        \\  PublicMethodDecl(run)
+        \\    Block({)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "interface_implementation_generic" {
+    const javaSource =
+        \\public class IntProcessor implements Processor<Integer> {
+        \\    public Integer process(Integer value) {
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(IntProcessor)
+        \\  Implements(implements)
+        \\    GenericType(Processor)
+        \\      Type(Integer)
+        \\  Type(Integer)
+        \\  PublicMethodDecl(process)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "abstract_class" {
+    const javaSource =
+        \\public abstract class AbstractClass {
+        \\    public abstract void test();
+        \\    public void concrete() {
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicAbstractClassDecl(AbstractClass)
+        \\  Type(void)
+        \\  PublicAbstractMethodDecl(test)
+        \\  Type(void)
+        \\  PublicMethodDecl(concrete)
+        \\    Block({)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "final_class" {
+    const javaSource =
+        \\public final class FinalClass {
+        \\    public void test() {
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(FinalClass)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "protected_field" {
+    const javaSource =
+        \\public class ProtectedFieldTest {
+        \\    protected String name;
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(ProtectedFieldTest)
+        \\  Type(String)
+        \\  ProtectedFieldDecl(name)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "abstract_method" {
+    const javaSource =
+        \\public abstract class Shape {
+        \\    public abstract double getArea();
+        \\}
+    ;
+    const expected =
+        \\PublicAbstractClassDecl(Shape)
+        \\  Type(double)
+        \\  PublicAbstractMethodDecl(getArea)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "final_method" {
+    const javaSource =
+        \\public class Parent {
+        \\    public final void immutable() {
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Parent)
+        \\  Type(void)
+        \\  PublicMethodDecl(immutable)
+        \\    Block({)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "package_private_field" {
+    const javaSource =
+        \\public class PackagePrivateTest {
+        \\    int count;
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(PackagePrivateTest)
+        \\  Type(int)
+        \\  DefaultFieldDecl(count)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "static_field" {
+    const javaSource =
+        \\public class StaticFieldTest {
+        \\    public static final String VERSION = "1.0";
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(StaticFieldTest)
+        \\  Type(String)
+        \\  PublicStaticFieldDecl(VERSION)
+        \\    Literal(1.0)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "multiple_inheritance_interfaces" {
+    const javaSource =
+        \\public class MyClass implements Runnable, Comparable {
+        \\    public void run() {
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(MyClass)
+        \\  Implements(implements)
+        \\    Identifier(Runnable)
+        \\    Identifier(Comparable)
+        \\  Type(void)
+        \\  PublicMethodDecl(run)
+        \\    Block({)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "interface_declaration" {
+    const javaSource =
+        \\public interface MyInterface {
+        \\    void doSomething();
+        \\}
+    ;
+    const expected =
+        \\PublicInterfaceDecl(MyInterface)
+        \\  Type(void)
+        \\  DefaultMethodDecl(doSomething)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "enum_declaration" {
+    const javaSource =
+        \\public enum Color {
+        \\    RED, GREEN, BLUE
+        \\}
+    ;
+    const expected =
+        \\PublicEnumDecl(Color)
+        \\  EnumConstant(RED)
+        \\  EnumConstant(GREEN)
+        \\  EnumConstant(BLUE)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "inner_class" {
+    const javaSource =
+        \\public class Outer {
+        \\    public class Inner {
+        \\        public void test() {
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Outer)
+        \\  PublicClassDecl(Inner)
+        \\    Type(void)
+        \\    PublicMethodDecl(test)
+        \\      Block({)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "static_inner_class" {
+    const javaSource =
+        \\public class Outer {
+        \\    public static class Static {
+        \\        public void test() {
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Outer)
+        \\  PublicClassDecl(Static)
+        \\    Type(void)
+        \\    PublicMethodDecl(test)
+        \\      Block({)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "anonymous_class_basic" {
+    // Anonymous classes (e.g. new Runnable() { ... }) are not yet supported.
+    // This test covers the constructor call portion without the class body.
+    // Full anonymous class support would require parsing a class body after the
+    // closing parenthesis of the constructor call.
+    const javaSource =
+        \\public class AnonymousExample {
+        \\    public void test() {
+        \\        Runnable r = new Runnable();
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(AnonymousExample)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(Runnable)
+        \\        LocalVariableDeclaration(r)
+        \\        BinaryOp(=)
+        \\        NewExpression(new)
+        \\          Type(Runnable)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "anonymous_class_with_method" {
+    const javaSource =
+        \\public class AnonymousExample {
+        \\    public void test() {
+        \\        Runnable r = new Runnable() {
+        \\            public void run() {
+        \\            }
+        \\        };
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(AnonymousExample)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(Runnable)
+        \\        LocalVariableDeclaration(r)
+        \\        BinaryOp(=)
+        \\        NewExpression(new)
+        \\          Type(Runnable)
+        \\          AnonymousClass(_)
+        \\            Type(void)
+        \\            PublicMethodDecl(run)
+        \\              Block({)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "EvalFile.java" {
+    const javaSource =
+        \\    /*
+        \\ * Copyright (c) 2010, 2013, Oracle and/or its affiliates. All rights reserved.
+        \\ *
+        \\ * Redistribution and use in source and binary forms, with or without
+        \\ * modification, are permitted provided that the following conditions
+        \\ * are met:
+        \\ *
+        \\ *   - Redistributions of source code must retain the above copyright
+        \\ *     notice, this list of conditions and the following disclaimer.
+        \\ *
+        \\ *   - Redistributions in binary form must reproduce the above copyright
+        \\ *     notice, this list of conditions and the following disclaimer in the
+        \\ *     documentation and/or other materials provided with the distribution.
+        \\ *
+        \\ *   - Neither the name of Oracle nor the names of its
+        \\ *     contributors may be used to endorse or promote products derived
+        \\ *     from this software without specific prior written permission.
+        \\ *
+        \\ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+        \\ * IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+        \\ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+        \\ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
+        \\ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+        \\ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+        \\ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+        \\ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+        \\ * LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+        \\ * NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+        \\ * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+        \\ */
+        \\
+        \\import javax.script.ScriptEngine;
+        \\import javax.script.ScriptEngineManager;
+        \\
+        \\@SuppressWarnings("javadoc")
+        \\public class EvalFile {
+        \\    public static void main(final String[] args) throws Exception {
+        \\        // create a script engine manager
+        \\        final ScriptEngineManager factory = new ScriptEngineManager();
+        \\        // create JavaScript engine
+        \\        final ScriptEngine engine = factory.getEngineByName("nashorn");
+        \\        // evaluate JavaScript code from given file - specified by first argument
+        \\        engine.eval(new java.io.FileReader(args[0]));
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\ImportDecl(import)
+        \\  Identifier(javax)
+        \\  Identifier(script)
+        \\  Identifier(ScriptEngine)
+        \\ImportDecl(import)
+        \\  Identifier(javax)
+        \\  Identifier(script)
+        \\  Identifier(ScriptEngineManager)
+        \\PublicClassDecl(EvalFile)
+        \\  Type(void)
+        \\  PublicStaticMethodDecl(main)
+        \\    Parameter(_)
+        \\      ArrayType(String)
+        \\      LocalVariableDeclaration(args)
+        \\    Throws(throws)
+        \\      Identifier(Exception)
+        \\    Block({)
+        \\      Statement(_)
+        \\      Statement(_)
+        \\        Type(ScriptEngineManager)
+        \\        LocalVariableDeclaration(factory)
+        \\        BinaryOp(=)
+        \\        NewExpression(new)
+        \\          Type(ScriptEngineManager)
+        \\      Statement(_)
+        \\      Statement(_)
+        \\        Type(ScriptEngine)
+        \\        LocalVariableDeclaration(engine)
+        \\        BinaryOp(=)
+        \\        Identifier(factory)
+        \\        MethodCall(getEngineByName)
+        \\          Literal(nashorn)
+        \\      Statement(_)
+        \\        Identifier(engine)
+        \\        MethodCall(eval)
+        \\          NewExpression(new)
+        \\            Type(FileReader)
+        \\            Identifier(args)
+        \\            ArrayAccess([)
+        \\              Literal(0)
+    ;
+    try testParse(javaSource, expected);
+}
+
+// Phase 8 + Class Features: Comprehensive Java Language Support
 //
-// Test Coverage: 55 tests (46 from prior phases + 9 from Phase 8)
+// Test Coverage: 69 tests (46 base + 9 Phase 8 + 14 class features)
 //
 // The parser implements the following:
-// 
+//
 // Class & Method Features:
-// - Class declarations (public)
+// - Class declarations (public, abstract, final)
 // - Method declarations (void and non-void return types)
+// - Method modifiers (static, abstract, final)
 // - Constructor declarations
-// - Static methods
 // - Method overloading
-// - Field declarations (private, public)
+// - Field declarations (private, public, protected, package-private)
+// - Field modifiers (static, final)
 // - Field initialization
+// - Inheritance (extends)
+// - Interface implementation (implements, single and multiple)
+// - Inner classes (nested classes)
+// - Interface declarations
+// - Enum declarations
 //
 // Control Flow:
 // - If/else-if/else statements
@@ -2345,15 +3076,411 @@ test "enhanced_for_loop" {
 // - Bitwise operators
 // - Hexadecimal/Octal/Binary number literals
 // - Type casting
-// - Abstract/Final modifiers
-// - Interfaces/Enums
-// - Annotations
-// - Inheritance (extends)
+// - Annotations (@Override, etc.)
+// - Static/Instance initializer blocks
+// - Anonymous classes
+// - Character literals and Unicode escapes
+// - Synchronized methods (blocks are supported)
 
-const std = @import("std");
+test "anonymous_class_simple" {
+    const javaSource =
+        \\public class AnonymousTest {
+        \\    public void test() {
+        \\        Runnable r = new Runnable() {
+        \\            public void run() { }
+        \\        };
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(AnonymousTest)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(Runnable)
+        \\        LocalVariableDeclaration(r)
+        \\        BinaryOp(=)
+        \\        NewExpression(new)
+        \\          Type(Runnable)
+        \\          AnonymousClass(_)
+        \\            Type(void)
+        \\            PublicMethodDecl(run)
+        \\              Block({)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "anonymous_class_with_annotations" {
+    const javaSource =
+        \\public class AnnotationTest {
+        \\    public void test() {
+        \\        Object obj = new Object() {
+        \\            @Override
+        \\            public String toString() {
+        \\                return "test";
+        \\            }
+        \\        };
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(AnnotationTest)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(Object)
+        \\        LocalVariableDeclaration(obj)
+        \\        BinaryOp(=)
+        \\        NewExpression(new)
+        \\          Type(Object)
+        \\          AnonymousClass(_)
+        \\            Annotation(Override)
+        \\            Type(String)
+        \\            PublicMethodDecl(toString)
+        \\              Block({)
+        \\                Return(return)
+        \\                  Literal(test)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "anonymous_class_with_constructor_args" {
+    const javaSource =
+        \\public class ConstructorArgsTest {
+        \\    public void test() {
+        \\        Thread t = new Thread(new Runnable() {
+        \\            public void run() { }
+        \\        });
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(ConstructorArgsTest)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(Thread)
+        \\        LocalVariableDeclaration(t)
+        \\        BinaryOp(=)
+        \\        NewExpression(new)
+        \\          Type(Thread)
+        \\          NewExpression(new)
+        \\            Type(Runnable)
+        \\            AnonymousClass(_)
+        \\              Type(void)
+        \\              PublicMethodDecl(run)
+        \\                Block({)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "anonymous_class_with_multiple_members" {
+    const javaSource =
+        \\public class MultipleTest {
+        \\    public void test() {
+        \\        new MyClass() {
+        \\            private int x;
+        \\            public void method1() { }
+        \\            public void method2() { }
+        \\        };
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(MultipleTest)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        NewExpression(new)
+        \\          Type(MyClass)
+        \\          AnonymousClass(_)
+        \\            Type(int)
+        \\            PrivateFieldDecl(x)
+        \\            Type(void)
+        \\            PublicMethodDecl(method1)
+        \\              Block({)
+        \\            Type(void)
+        \\            PublicMethodDecl(method2)
+        \\              Block({)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "anonymous_class_nested" {
+    const javaSource =
+        \\public class NestedTest {
+        \\    public void test() {
+        \\        new Outer() {
+        \\            void method() {
+        \\                new Inner() {
+        \\                    void innerMethod() { }
+        \\                };
+        \\            }
+        \\        };
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(NestedTest)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        NewExpression(new)
+        \\          Type(Outer)
+        \\          AnonymousClass(_)
+        \\            Type(void)
+        \\            DefaultMethodDecl(method)
+        \\              Block({)
+        \\                Statement(_)
+        \\                  NewExpression(new)
+        \\                    Type(Inner)
+        \\                    AnonymousClass(_)
+        \\                      Type(void)
+        \\                      DefaultMethodDecl(innerMethod)
+        \\                        Block({)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "anonymous_class_only_fields" {
+    const javaSource =
+        \\public class OnlyFieldsTest {
+        \\    public void test() {
+        \\        new MyClass() {
+        \\            private int x = 10;
+        \\            public String name = "test";
+        \\        };
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(OnlyFieldsTest)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        NewExpression(new)
+        \\          Type(MyClass)
+        \\          AnonymousClass(_)
+        \\            Type(int)
+        \\            PrivateFieldDecl(x)
+        \\              Literal(10)
+        \\            Type(String)
+        \\            PublicFieldDecl(name)
+        \\              Literal(test)
+        ;
+        try testParse(javaSource, expected);
+        }
+
+test "array_initialization_with_size" {
+    const javaSource =
+        \\public class ArrayTest {
+        \\    public void test() {
+        \\        int[] arr = new int[5];
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(ArrayTest)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        ArrayType(int)
+        \\        LocalVariableDeclaration(arr)
+        \\        BinaryOp(=)
+        \\        NewExpression(new)
+        \\          ArrayType(int)
+        \\          Literal(5)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "array_declaration_with_assignment" {
+    const javaSource =
+        \\public class ArrayTest {
+        \\    public void test() {
+        \\        int[] nums = arr;
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(ArrayTest)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        ArrayType(int)
+        \\        LocalVariableDeclaration(nums)
+        \\        BinaryOp(=)
+        \\        Identifier(arr)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "array_initializer_with_literals" {
+    const javaSource =
+        \\public class ArrayTest {
+        \\    public void test() {
+        \\        int[] nums = {1, 2, 3, 4, 5};
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(ArrayTest)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        ArrayType(int)
+        \\        LocalVariableDeclaration(nums)
+        \\        BinaryOp(=)
+        \\        ArrayInitializer(_)
+        \\          Literal(1)
+        \\          Literal(2)
+        \\          Literal(3)
+        \\          Literal(4)
+        \\          Literal(5)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "array_initializer_with_new_int" {
+    const javaSource =
+        \\public class ArrayTest {
+        \\    public void test() {
+        \\        int[] nums = new int[]{1, 2, 3};
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(ArrayTest)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        ArrayType(int)
+        \\        LocalVariableDeclaration(nums)
+        \\        BinaryOp(=)
+        \\        NewExpression(new)
+        \\          ArrayType(int)
+        \\          ArrayInitializer(_)
+        \\            Literal(1)
+        \\            Literal(2)
+        \\            Literal(3)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "array_initializer_with_new_string" {
+    const javaSource =
+        \\public class ArrayTest {
+        \\    public void test() {
+        \\        String[] names = new String[]{"Alice", "Bob"};
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(ArrayTest)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        ArrayType(String)
+        \\        LocalVariableDeclaration(names)
+        \\        BinaryOp(=)
+        \\        NewExpression(new)
+        \\          ArrayType(String)
+        \\          ArrayInitializer(_)
+        \\            Literal(Alice)
+        \\            Literal(Bob)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "array_initializer_empty" {
+    const javaSource =
+        \\public class ArrayTest {
+        \\    public void test() {
+        \\        int[] empty = {};
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(ArrayTest)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        ArrayType(int)
+        \\        LocalVariableDeclaration(empty)
+        \\        BinaryOp(=)
+        \\        ArrayInitializer(_)
+    ;
+    try testParse(javaSource, expected);
+}
+
+        // Array field initialization with {} syntax currently not supported
+        // (parser confuses {} with code blocks)
+
+        test "multi_dimensional_array_access" {
+        const javaSource =
+        \\public class ArrayTest {
+        \\    public void test() {
+        \\        int value = matrix[0][1];
+        \\    }
+        \\}
+        ;
+        const expected =
+        \\PublicClassDecl(ArrayTest)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(value)
+        \\        BinaryOp(=)
+        \\        Identifier(matrix)
+        \\        ArrayAccess([)
+        \\          Literal(0)
+        \\        ArrayAccess([)
+        \\          Literal(1)
+        ;
+        try testParse(javaSource, expected);
+        }
+
+        test "array_declaration_in_parameters" {
+            const javaSource =
+                \\public class ArrayTest {
+                \\    public void process(String[] args, int[] values) {
+                \\    }
+                \\}
+            ;
+            const expected =
+                \\PublicClassDecl(ArrayTest)
+                \\  Type(void)
+                \\  PublicMethodDecl(process)
+                \\    Parameter(_)
+                \\      ArrayType(String)
+                \\      LocalVariableDeclaration(args)
+                \\    Parameter(_)
+                \\      ArrayType(int)
+                \\      LocalVariableDeclaration(values)
+                \\    Block({)
+            ;
+            try testParse(javaSource, expected);
+        }
+
+        const std = @import("std");
 const StringTable = @import("StringTable.zig");
 const Tokenizer = @import("Tokenizer.zig");
 const Parser = @import("Parser.zig");
 const Ast = @import("Ast.zig");
 const Snapshot = @import("Snapshot.zig");
+const Config = @import("Config.zig");
 const snap = Snapshot.snap;

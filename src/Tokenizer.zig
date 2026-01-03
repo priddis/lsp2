@@ -138,10 +138,42 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 i += 1;
                 continue :tokenize_loop .start;
             },
+            '@' => {
+                const str = try string_table.put("@");
+                try tokens.append(gpa, .{ .str = str, .offset = i, .length = 0, .type = .at });
+                i += 1;
+                continue :tokenize_loop .start;
+            },
             '+', '*', '/', '-', '=', '\\', '!', '<', '>', '&', '|', '%' => {
+                // Check for comments first (only when the char is '/')
+                if (text[i] == '/' and i + 1 < text.len) {
+                    if (text[i + 1] == '/') {
+                        // Single-line comment: skip to end of line
+                        i += 2;
+                        while (i < text.len and text[i] != '\n') {
+                            i += 1;
+                        }
+                        if (i < text.len and text[i] == '\n') {
+                            i += 1;
+                        }
+                        continue :tokenize_loop .start;
+                    } else if (text[i + 1] == '*') {
+                        // Multi-line comment: skip to */
+                        i += 2;
+                        while (i + 1 < text.len) {
+                            if (text[i] == '*' and text[i + 1] == '/') {
+                                i += 2;
+                                break;
+                            }
+                            i += 1;
+                        }
+                        continue :tokenize_loop .start;
+                    }
+                }
+
                 var token_len: usize = 1;
                 var token_str: []const u8 = undefined;
-            
+
                 // Check for four-character operators first
                 if (i + 4 <= text.len) {
                     const four_char = text[i .. i + 4];
@@ -534,7 +566,7 @@ pub const TokenType = enum {
     bool_literal_true,
     bool_literal_false,
     null_literal,
-    
+
     //Symbols
     lparen,
     rparen,
@@ -590,6 +622,7 @@ pub const TokenType = enum {
     semicolon,
     colon,
     question,
+    at,
 };
 const Modifiers = std.StaticStringMap(TokenType).initComptime(.{
     .{ "l", .number_long },
@@ -698,7 +731,7 @@ const Constants = std.StaticStringMap(TokenType).initComptime(.{
     .{ "<<=", .lshiftequal },
     .{ ">>=", .rshiftequal },
     .{ ">>>=", .urshiftequal },
-    });
+});
 
 pub fn extract(gpa: std.mem.Allocator, T: type, items: []T, comptime field_name: []const u8) ![]@FieldType(T, field_name) {
     const result = try gpa.alloc(@FieldType(T, field_name), items.len);
