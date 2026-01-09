@@ -144,7 +144,7 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 i += 1;
                 continue :tokenize_loop .start;
             },
-            '+', '*', '/', '-', '=', '\\', '!', '<', '>', '&', '|', '%' => {
+            '+', '*', '/', '-', '=', '\\', '!', '<', '>', '&', '|', '%', '~' => {
                 // Check for comments first (only when the char is '/')
                 if (text[i] == '/' and i + 1 < text.len) {
                     if (text[i + 1] == '/') {
@@ -623,7 +623,8 @@ pub const TokenType = enum {
     colon,
     question,
     at,
-};
+    tilde,
+    };
 const Modifiers = std.StaticStringMap(TokenType).initComptime(.{
     .{ "l", .number_long },
     .{ "L", .number_long },
@@ -731,7 +732,8 @@ const Constants = std.StaticStringMap(TokenType).initComptime(.{
     .{ "<<=", .lshiftequal },
     .{ ">>=", .rshiftequal },
     .{ ">>>=", .urshiftequal },
-});
+    .{ "~", .tilde },
+    });
 
 pub fn extract(gpa: std.mem.Allocator, T: type, items: []T, comptime field_name: []const u8) ![]@FieldType(T, field_name) {
     const result = try gpa.alloc(@FieldType(T, field_name), items.len);

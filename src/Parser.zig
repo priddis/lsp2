@@ -373,8 +373,26 @@ fn parseClassMember(self: *Parser) void {
         return;
     }
 
+    // Remember the index of the type node
+    const type_node_idx = self.ast.last();
+
     // Get the member name
     const name_tok = self.consumeToken(.identifier) orelse return;
+
+    // Check for array brackets after identifier (e.g., String names[])
+    // This happens before checking for lparen (method) vs field
+    if (self.peek().type == .lbracket) {
+        while (self.peek().type == .lbracket) {
+            self.advance();
+            self.expectToken(.rbracket);
+        }
+        // Change the type node to ArrayType
+        const type_idx = @intFromEnum(type_node_idx);
+        const tag = self.ast.nodes.items(.tag)[type_idx];
+        if (tag == .Type) {
+            self.ast.nodes.items(.tag)[type_idx] = .ArrayType;
+        }
+    }
 
     // Method or constructor: has lparen
     if (self.matchToken(.lparen)) {
@@ -405,8 +423,24 @@ fn parseClassMember(self: *Parser) void {
             const field_node = self.openParent(field_tag, current_field_tok.str, @intCast(current_field_tok.offset));
 
             // Optional initializer
-            if (self.consumeToken(.equal) != null) {
-                self.parseExpression();
+            if (self.consumeToken(.equal)) |eq_tok| {
+                // Check if this is an array initializer {1, 2, 3}
+                if (self.matchToken(.lcurly)) {
+                    self.addSibling(.BinaryOp, eq_tok.str, @intCast(eq_tok.offset));
+                    self.advance(); // consume {
+                    // Parse array elements directly (no ArrayInitializer wrapper)
+                    if (!self.matchToken(.rcurly)) {
+                        self.parseExpression();
+                        while (self.matchToken(.comma)) {
+                            self.advance();
+                            if (self.matchToken(.rcurly)) break; // trailing comma
+                            self.parseExpression();
+                        }
+                    }
+                    self.expectToken(.rcurly);
+                } else {
+                    self.parseExpression();
+                }
             }
 
             self.closeParent(field_node, self.ast.last());
@@ -914,9 +948,26 @@ fn parseAssignment(self: *Parser) void {
         self.parseType();
 
         // This is a variable declaration
+        // Remember the type node before consuming the identifier
+        const type_node_idx = self.ast.last();
+
         // Parse variable name
         const name_tok = self.consumeToken(.identifier).?;
         self.addSibling(.LocalVariableDeclaration, name_tok.str, @intCast(name_tok.offset));
+
+        // Handle array brackets after identifier (e.g., String names[])
+        if (self.peek().type == .lbracket) {
+            while (self.peek().type == .lbracket) {
+                self.advance();
+                self.expectToken(.rbracket);
+            }
+            // Change the type node to ArrayType
+            const type_idx = @intFromEnum(type_node_idx);
+            const tag = self.ast.nodes.items(.tag)[type_idx];
+            if (tag == .Type) {
+                self.ast.nodes.items(.tag)[type_idx] = .ArrayType;
+            }
+        }
 
         // Optional initializer - parse the full expression (including assignment)
         if (self.matchToken(.equal)) {
