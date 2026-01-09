@@ -67,7 +67,7 @@ pub const TokenList = struct {
         return self.tokens.items[self.index];
     }
 
-    pub fn peekLeft(self: TokenList, offset: u8) Token {
+    pub fn peekLeft(self: TokenList, offset: usize) Token {
         if (offset > self.index or self.index - offset >= self.tokens.items.len) {
             return .eof_token;
         }

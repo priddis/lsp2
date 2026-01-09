@@ -15,7 +15,7 @@ gpa: std.mem.Allocator,
 tokens: TokenList,
 strings: *StringTable,
 ast: Ast,
-fuel: u8,
+fuel: u16,
 
 pub fn parse(
     buf: [:0]const u8,
@@ -30,7 +30,7 @@ pub fn parse(
         .strings = string_table,
         .tokens = tokens,
         .ast = Ast.init(gpa, string_table),
-        .fuel = 255, //DO NOT INCREASE. Assume running out of fuel is a bug.
+        .fuel = std.math.maxInt(u16), //DO NOT INCREASE. Assume running out of fuel is a bug.
         .file_name = file_name,
     };
     parser.parseFile();
@@ -39,8 +39,13 @@ pub fn parse(
 
 fn peek(self: *Parser) Token {
     if (self.fuel == 0) {
+        var buf: [1024 * 10]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        self.ast.print(&w) catch @panic("Oh no!");
+        const wstart = if (w.end < 1024) 0 else w.end - 1024;
+
         const t = self.tokens.peek();
-        std.debug.panic("out of fuel. Stopped on token: {s}({s}) in file {s}\nOffset:{d}\nContext:{s} {s} {s} {s} {s} {s}\n", .{
+        std.debug.panic("out of fuel. Stopped on token: {s}({s}) in file {s}\nOffset:{d}\nContext:{s} {s} {s} {s} {s} {s}\n==========\n{s}\n==================\n", .{
             @tagName(t.type),
             self.strings.toSlice(t.str),
             self.file_name,
@@ -51,6 +56,7 @@ fn peek(self: *Parser) Token {
             self.strings.toSlice(self.tokens.peekRight(2).str),
             self.strings.toSlice(self.tokens.peekRight(3).str),
             self.strings.toSlice(self.tokens.peekRight(4).str),
+            buf[wstart..w.end],
         });
     }
     self.fuel -= 1;
@@ -59,15 +65,24 @@ fn peek(self: *Parser) Token {
 
 fn peekRight(self: *Parser, n: usize) Token {
     if (self.fuel == 0) {
-        const t = self.peek();
+        const t = self.tokens.peek();
         std.debug.panic("out of fuel {s}({s})\n", .{ @tagName(t.type), self.strings.toSlice(t.str) });
     }
     self.fuel -= 1;
     return self.tokens.peekRight(n);
 }
 
+fn peekLeft(self: *Parser, n: usize) Token {
+    if (self.fuel == 0) {
+        const t = self.tokens.peek();
+        std.debug.panic("out of fuel {s}({s})\n", .{ @tagName(t.type), self.strings.toSlice(t.str) });
+    }
+    self.fuel -= 1;
+    return self.tokens.peekLeft(n);
+}
+
 fn advance(self: *Parser) void {
-    self.fuel = 255;
+    self.fuel = std.math.maxInt(u16); //DO NOT INCREASE. Assume running out of fuel is a bug.
     self.tokens.advance();
 }
 
@@ -81,13 +96,13 @@ fn matchTokenRight(self: *Parser, token_type: Tokenizer.TokenType, offset: u8) b
 fn expectToken(self: *Parser, token_type: Tokenizer.TokenType) void {
     if (self.peek().type != token_type) {
         reportError();
+        //std.debug.panic("Expected token {s}, was {s}", .{ @tagName(token_type), @tagName(self.peek().type) });
     }
     self.advance();
 
     return;
 }
 
-// TODO
 fn reportError() void {}
 
 fn consumeToken(self: *Parser, token_type: Tokenizer.TokenType) ?Token {
@@ -328,7 +343,7 @@ fn parseClassMember(self: *Parser) void {
     // Constructors don't have a return type, so they're just: ClassName(params) { ... }
     if (self.matchToken(.identifier) and self.matchTokenRight(.lparen, 1)) {
         // This is a constructor
-        const identifier = self.consumeToken(.identifier).?;
+        const identifier = self.consumeToken(.identifier) orelse return;
 
         const method_tag = mods.getMethodTag();
         const method_node = self.openParent(method_tag, identifier.str, @intCast(identifier.offset));
@@ -569,6 +584,32 @@ fn parseIfStatement(self: *Parser) void {
     self.closeParent(if_node, self.ast.last());
 }
 
+fn isEnhancedForLoop(self: *Parser) bool {
+    // Look ahead to detect enhanced for by searching for a colon at paren depth 0
+    // Limited to 30 tokens ahead to avoid fuel exhaustion
+    var offset: usize = 0;
+    var paren_depth: u32 = 0;
+    while (offset < 30) {
+        const tok = self.peekRight(offset);
+        if (tok.type == .eof) break;
+
+        if (tok.type == .lparen) {
+            paren_depth += 1;
+        } else if (tok.type == .rparen) {
+            if (paren_depth == 0) break; // End of for parameter list
+            paren_depth -= 1;
+        } else if (tok.type == .colon and paren_depth == 0) {
+            return true; // Found colon at depth 0, this is enhanced for
+        } else if (tok.type == .semicolon and paren_depth == 0) {
+            return false; // Found semicolon at depth 0, this is traditional for
+        }
+
+        offset += 1;
+    }
+
+    return false; // Default to traditional for
+}
+
 fn parseForStatement(self: *Parser) void {
     const for_tok = self.consumeToken(.for_keyword).?;
     self.expectToken(.lparen);
@@ -577,27 +618,7 @@ fn parseForStatement(self: *Parser) void {
     // Enhanced for has: Type Identifier : Expression
     // Traditional for has: (init); (cond); (update)
 
-    // Save position to potentially backtrack
-    const checkpoint = self.tokens.index;
-
-    // Try to detect enhanced for by looking ahead for a colon
-    var is_enhanced_for = false;
-    var paren_depth: u32 = 1;
-    while (paren_depth > 0 and self.peek().type != .eof) {
-        if (self.matchToken(.lparen)) {
-            paren_depth += 1;
-        } else if (self.matchToken(.rparen)) {
-            paren_depth -= 1;
-            if (paren_depth == 0) break;
-        } else if (self.matchToken(.colon) and paren_depth == 1) {
-            is_enhanced_for = true;
-            break;
-        }
-        self.advance();
-    }
-
-    // Reset to checkpoint
-    self.tokens.index = checkpoint;
+    const is_enhanced_for = self.isEnhancedForLoop();
 
     if (is_enhanced_for) {
         self.parseEnhancedForStatement(for_tok);
@@ -639,7 +660,7 @@ fn parseEnhancedForStatement(self: *Parser, for_tok: Token) void {
     self.parseType();
 
     // Parse variable name
-    const name_tok = self.consumeToken(.identifier).?;
+    const name_tok = self.consumeToken(.identifier) orelse return;
     self.addSibling(.LocalVariableDeclaration, name_tok.str, @intCast(name_tok.offset));
 
     // Expect colon
@@ -1185,7 +1206,7 @@ fn parsePrimaryExpr(self: *Parser) void {
 
             // Check for array initializer or anonymous class body
             if (self.matchToken(.lcurly)) {
-                if (self.isArrayInitializerBlock()) {
+                if (self.peekLeft(1).type == .rbracket) {
                     // Parse array initializer: new Type[] { expr, expr, ... }
                     const init_node = self.openParent(.ArrayInitializer, StringHandle.empty, @intCast(self.peek().offset));
                     self.expectToken(.lcurly);
@@ -1366,10 +1387,6 @@ fn parseType(self: *Parser) void {
                 type_offset = @intCast(last.offset);
             }
         }
-    } else if (self.matchToken(.void_keyword)) {
-        const tok = self.consumeToken(.void_keyword).?;
-        type_str = tok.str;
-        type_offset = @intCast(tok.offset);
     } else {
         return;
     }
@@ -1606,7 +1623,6 @@ fn collectModifiers(self: *Parser) Modifiers {
 /// Anonymous class: new Type() { @Override void method() {} }
 /// Key difference: array initializers contain expressions separated by commas/closing brace.
 /// Anonymous classes contain member declarations (which may have modifiers/types).
-/// This uses direct token access (peekRight) to avoid consuming fuel.
 fn isArrayInitializerBlock(self: *Parser) bool {
     // We're currently at '{'
     if (!self.matchToken(.lcurly)) {
@@ -1623,18 +1639,21 @@ fn isArrayInitializerBlock(self: *Parser) bool {
     }
 
     // Tokens that unambiguously indicate class member declarations
-    const is_modifier = switch (first_tok.type) {
-        .public_keyword, .private_keyword, .protected_keyword, .static_keyword, .final_keyword, .abstract_keyword, .synchronized_keyword, .volatile_keyword, .transient_keyword, .strictfp_keyword, .native_keyword, .default_keyword => true,
-        else => false,
-    };
-
-    if (is_modifier) {
-        return false;
-    }
-
-    // Check if it looks like an annotation (indicating class member)
-    if (first_tok.type == .at) {
-        return false;
+    switch (first_tok.type) {
+        .public_keyword,
+        .private_keyword,
+        .protected_keyword,
+        .static_keyword,
+        .final_keyword,
+        .abstract_keyword,
+        .synchronized_keyword,
+        .volatile_keyword,
+        .transient_keyword,
+        .strictfp_keyword,
+        .native_keyword,
+        .default_keyword,
+        .at,
+        => return false,
     }
 
     // Scan a limited window ahead to look for distinguishing patterns
@@ -1687,6 +1706,7 @@ fn isArrayInitializerBlock(self: *Parser) bool {
 fn isTypeKeyword(self: *Parser) bool {
     const tok = self.peek();
     return switch (tok.type) {
+        .void_keyword,
         .int_keyword,
         .long_keyword,
         .float_keyword,

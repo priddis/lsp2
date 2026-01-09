@@ -9,7 +9,7 @@ pub fn main() !void {
     };
     defer std.debug.print("memory requested {d}\n", .{debug_allocator.total_requested_bytes});
 
-    try iterateDir(gpa, "/var/home/mp/code/openjdk-jdk11/");
+    try iterateDir(gpa, "/var/home/mp/code/openjdk-jdk11/src/");
     return;
 }
 
@@ -31,6 +31,7 @@ pub fn iterateDir(gpa: std.mem.Allocator, project: []const u8) !void {
             entry.basename.len > 5 and
             std.mem.eql(u8, ".java", entry.basename[entry.basename.len - 5 ..]))
         {
+            std.debug.print("{s}\n", .{entry.basename});
             const source_file_text: [:0]const u8 = @ptrCast(entry.dir.readFileAllocOptions(gpa, entry.basename, 100000, null, .@"1", 0) catch |e| std.debug.panic("Could not read file {s} because {s}", .{ entry.path, @errorName(e) }));
 
             //const uri = try std.mem.concat(gpa, u8, &.{ "file://", project, "/", entry.path }); //TODO, use fs.join function
@@ -74,7 +75,7 @@ fn testParse(input: [:0]const u8, expected: []const u8) !void {
     var ast = try Parser.parse(input, &string_table, gpa, "src/main.zig");
     defer ast.deinit();
     try ast.print(&w);
-    try std.testing.expectEqualStrings(expected, buf[0..expected.len]);
+    try std.testing.expectEqualStrings(expected, buf[0 .. w.end - 1]);
 }
 
 test "private_field" {
@@ -2616,6 +2617,13 @@ test "inheritance_extends_with_generic_field" {
         \\  PrivateFieldDecl(data)
         \\  Type(void)
         \\  PublicMethodDecl(put)
+        \\    Parameter(_)
+        \\      Type(String)
+        \\      LocalVariableDeclaration(key)
+        \\    Parameter(_)
+        \\      Type(Integer)
+        \\      LocalVariableDeclaration(value)
+        \\    Block({)
     ;
     try testParse(javaSource, expected);
 }
@@ -2635,6 +2643,13 @@ test "inheritance_extends_generic" {
         \\      Type(Integer)
         \\  Type(void)
         \\  PublicMethodDecl(put)
+        \\    Parameter(_)
+        \\      Type(String)
+        \\      LocalVariableDeclaration(key)
+        \\    Parameter(_)
+        \\      Type(Integer)
+        \\      LocalVariableDeclaration(value)
+        \\    Block({)
     ;
     try testParse(javaSource, expected);
 }
@@ -2671,6 +2686,10 @@ test "interface_implementation_generic" {
         \\      Type(Integer)
         \\  Type(Integer)
         \\  PublicMethodDecl(process)
+        \\    Parameter(_)
+        \\      Type(Integer)
+        \\      LocalVariableDeclaration(value)
+        \\    Block({)
     ;
     try testParse(javaSource, expected);
 }
@@ -3489,13 +3508,50 @@ test "array_with_new_and_anonymous_class" {
         \\    }
         \\}
     ;
-    const expected = "";
-    _ = expected;
-    const gpa = std.testing.allocator;
-    var string_table = StringTable.init(gpa);
-    defer string_table.deinit();
-    var ast = try Parser.parse(javaSource, &string_table, gpa, "test");
-    defer ast.deinit();
+    const expected =
+        \\PublicClassDecl(Main)
+        \\  Type(void)
+        \\  DefaultMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        ArrayType(Rule)
+        \\        LocalVariableDeclaration(rules)
+        \\        BinaryOp(=)
+        \\        NewExpression(new)
+        \\          ArrayType(Rule)
+        \\          ArrayInitializer(_)
+        \\            NewExpression(new)
+        \\              Type(Rule)
+        \\              NewExpression(new)
+        \\                Type(Handler)
+        \\                AnonymousClass(_)
+        \\                  Type(void)
+        \\                  PublicMethodDecl(run)
+        \\                    Block({)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test {
+    const javaSource =
+        \\public class Main {
+        \\  public static String ShortNames[] = {
+        \\    "name1",
+        \\    "name2",
+        \\    "name3",
+        \\  };
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Main)
+        \\  ArrayType(String)
+        \\  PublicStaticFieldDecl(ShortNames)
+        \\    BinaryOp(=)
+        \\    Literal(name1)
+        \\    Literal(name2)
+        \\    Literal(name3)
+    ;
+    try testParse(javaSource, expected);
 }
 
 const std = @import("std");
