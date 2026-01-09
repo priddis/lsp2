@@ -596,5 +596,49 @@ test "test snap" {
     try testParseS(javaSource, expected);
 }
 
+test "static_block" {
+    const javaSource =
+        \\public class Test {
+        \\    static {
+        \\        int x = 5;
+        \\    }
+        \\}
+    ;
+    const gpa = std.testing.allocator;
+    var buf: [1024 * 10]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+
+    var string_table = StringTable.init(gpa);
+    defer string_table.deinit();
+    var ast = try Parser.parse(javaSource, &string_table, gpa);
+    defer ast.deinit();
+    try ast.print(&w);
+    
+    const result = buf[0..w.end];
+    try std.testing.expect(std.mem.indexOf(u8, result, "StaticInitializerBlock") != null);
+}
+
+test "instance_initializer_block" {
+    const javaSource =
+        \\public class Test {
+        \\    {
+        \\        int x = 5;
+        \\    }
+        \\}
+    ;
+    const gpa = std.testing.allocator;
+    var buf: [1024 * 10]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+
+    var string_table = StringTable.init(gpa);
+    defer string_table.deinit();
+    var ast = try Parser.parse(javaSource, &string_table, gpa);
+    defer ast.deinit();
+    try ast.print(&w);
+    
+    const result = buf[0..w.end];
+    try std.testing.expect(std.mem.indexOf(u8, result, "InitializerBlock") != null);
+}
+
 const Snapshot = @import("Snapshot.zig");
 const snap = Snapshot.snap;

@@ -1,38 +1,32 @@
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
+    const gpa = init.gpa;
+    const io = init.io;
+
     //var debug_allocator: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .{ .requested_memory_limit = 4000 };
-    var debug_allocator: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .{};
-    const gpa, _ = gpa: {
-        break :gpa switch (@import("builtin").mode) {
-            .Debug, .ReleaseSafe => .{ debug_allocator.allocator(), true },
-            .ReleaseFast, .ReleaseSmall => .{ std.heap.smp_allocator, false },
-        };
-    };
-    defer std.debug.print("memory requested {d}\n", .{debug_allocator.total_requested_bytes});
+    //var debug_allocator: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .{};
+    //const gpa, _ = gpa: {
+    //    break :gpa switch (@import("builtin").mode) {
+    //        .Debug, .ReleaseSafe => .{ debug_allocator.allocator(), true },
+    //        .ReleaseFast, .ReleaseSmall => .{ std.heap.smp_allocator, false },
+    //    };
+    //};
+    //defer std.debug.print("memory requested {d}\n", .{debug_allocator.total_requested_bytes});
+    const project = "/var/home/mp/code/openjdk-jdk11/src/";
 
-    try iterateDir(gpa, "/var/home/mp/code/openjdk-jdk11/src/");
-    return;
-}
+    var project_dir = try std.Io.Dir.openDirAbsolute(io, project, .{ .iterate = true });
+    defer project_dir.close(io);
 
-pub fn iterateDir(gpa: std.mem.Allocator, project: []const u8) !void {
-    var project_dir = std.fs.openDirAbsolute(project, .{
-        .iterate = true,
-        .access_sub_paths = true,
-        .no_follow = true,
-    }) catch |err| {
-        std.debug.panic("Could not open dir {s} because of {s}\n", .{ project, @errorName(err) });
-    };
-    defer project_dir.close();
     var string_table = StringTable.init(gpa);
     defer string_table.deinit();
 
     var walker = try project_dir.walk(gpa);
-    while (walker.next() catch |e| std.debug.panic("Error walking {s}\n", .{@errorName(e)})) |entry| {
+    while (walker.next(io) catch |e| std.debug.panic("Error walking {s}\n", .{@errorName(e)})) |entry| {
         if (entry.kind == .file and
             entry.basename.len > 5 and
             std.mem.eql(u8, ".java", entry.basename[entry.basename.len - 5 ..]))
         {
             std.debug.print("{s}\n", .{entry.basename});
-            const source_file_text: [:0]const u8 = @ptrCast(entry.dir.readFileAllocOptions(gpa, entry.basename, 100000, null, .@"1", 0) catch |e| std.debug.panic("Could not read file {s} because {s}", .{ entry.path, @errorName(e) }));
+            const source_file_text: [:0]const u8 = @ptrCast(entry.dir.readFileAllocOptions(io, entry.basename, gpa, .unlimited, .@"1", 0) catch |e| std.debug.panic("Could not read file {s} because {s}", .{ entry.path, @errorName(e) }));
 
             //const uri = try std.mem.concat(gpa, u8, &.{ "file://", project, "/", entry.path }); //TODO, use fs.join function
             const ast = try Parser.parse(source_file_text, &string_table, gpa, entry.basename);
@@ -3532,6 +3526,41 @@ test "array_with_new_and_anonymous_class" {
     try testParse(javaSource, expected);
 }
 
+test "multidimensional_array_declaration" {
+    const javaSource =
+        \\public class MatrixTest {
+        \\    public void test() {
+        \\        int[][] matrix = new int[3][4];
+        \\        String[][][] grid = new String[2][3][4];
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(MatrixTest)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        ArrayType(int)
+        \\        LocalVariableDeclaration(matrix)
+        \\        BinaryOp(=)
+        \\        NewExpression(new)
+        \\          Type(int)
+        \\          Literal(3)
+        \\          Literal(4)
+        \\      Statement(_)
+        \\        ArrayType(String)
+        \\        LocalVariableDeclaration(grid)
+        \\        BinaryOp(=)
+        \\        NewExpression(new)
+        \\          Type(String)
+        \\          Literal(2)
+        \\          Literal(3)
+        \\          Literal(4)
+    ;
+    try testParse(javaSource, expected);
+}
+
 test {
     const javaSource =
         \\public class Main {
@@ -3552,6 +3581,92 @@ test {
         \\    Literal(name3)
     ;
     try testParse(javaSource, expected);
+}
+
+test {
+    const javaSource =
+        \\public class Main {
+        \\ Object.Option option = new Object.Option("arg");
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Main)
+        \\  Type(Option)
+        \\  DefaultFieldDecl(option)
+        \\    NewExpression(new)
+        \\      Type(Option)
+        \\      Literal(arg)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "multidimensional_array_enum_brackets_on_identifier" {
+    const javaSource =
+        \\public class ColorMatrix {
+        \\    enum Color {
+        \\        RED, GREEN, BLUE
+        \\    }
+        \\    public void test() {
+        \\        Color colors[][] = new Color[][] {
+        \\            null,
+        \\            {
+        \\                Color.blue,
+        \\                Color.red
+        \\            }
+        \\        }
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(ColorMatrix)
+        \\  DefaultEnumDecl(Color)
+        \\    EnumConstant(RED)
+        \\    EnumConstant(GREEN)
+        \\    EnumConstant(BLUE)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        ArrayType(Color)
+        \\        LocalVariableDeclaration(colors)
+        \\        BinaryOp(=)
+        \\        NewExpression(new)
+        \\          Type(Color)
+        \\          ArrayInitializer(_)
+        \\            Literal(null)
+        \\      Statement(_)
+        \\        FieldAccess(blue)
+        \\      Statement(_)
+        \\        Identifier(Color)
+        \\        FieldAccess(red)
+    ;
+    try testParse(javaSource, expected);
+}
+
+test "2d static array" {
+    const src =
+        \\class ColorClass {
+        \\static Color colorsets[][] = new Color[][] {
+        \\    null,
+        \\    {
+        \\        Color.blue,       Color.red,
+        \\        Color.green,      Color.yellow,
+        \\        Color.blue,
+        \\    },
+        \\    {
+        \\        transparentBlack, Color.red,
+        \\        Color.green,      transparentBlack,
+        \\        transparentBlack,
+        \\    },
+        \\    {
+        \\        Color.blue,       translucentRed,
+        \\        translucentGreen, translucentYellow,
+        \\        translucentRed,
+        \\    },
+        \\}; }
+    ;
+    const expected = "a";
+    try testParse(src, expected);
 }
 
 const std = @import("std");

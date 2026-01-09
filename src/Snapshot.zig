@@ -8,7 +8,8 @@ const Snapshot = @This();
 
 pub fn assertEquals(s: Snapshot, in: []const u8) !void {
     s.expectEqualStrings(in) catch |e| {
-        if (e == error.TestExpectedEqual and std.process.hasEnvVarConstant("SnapshotUpdate")) {
+        //if (e == error.TestExpectedEqual and std.process.Environ.containsConstant("SnapshotUpdate")) {
+        if (false) {
             var src_dir = try std.fs.cwd().openDir("src", .{});
             defer src_dir.close();
 
