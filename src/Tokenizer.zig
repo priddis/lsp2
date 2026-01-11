@@ -624,7 +624,7 @@ pub const TokenType = enum {
     question,
     at,
     tilde,
-    };
+};
 const Modifiers = std.StaticStringMap(TokenType).initComptime(.{
     .{ "l", .number_long },
     .{ "L", .number_long },
@@ -733,7 +733,7 @@ const Constants = std.StaticStringMap(TokenType).initComptime(.{
     .{ ">>=", .rshiftequal },
     .{ ">>>=", .urshiftequal },
     .{ "~", .tilde },
-    });
+});
 
 pub fn extract(gpa: std.mem.Allocator, T: type, items: []T, comptime field_name: []const u8) ![]@FieldType(T, field_name) {
     const result = try gpa.alloc(@FieldType(T, field_name), items.len);

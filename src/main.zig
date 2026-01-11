@@ -1,16 +1,8 @@
 pub fn main(init: std.process.Init) !void {
-    const gpa = init.gpa;
+    const gpa = init.arena;
+    defer init.arena.deinit();
     const io = init.io;
 
-    //var debug_allocator: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .{ .requested_memory_limit = 4000 };
-    //var debug_allocator: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .{};
-    //const gpa, _ = gpa: {
-    //    break :gpa switch (@import("builtin").mode) {
-    //        .Debug, .ReleaseSafe => .{ debug_allocator.allocator(), true },
-    //        .ReleaseFast, .ReleaseSmall => .{ std.heap.smp_allocator, false },
-    //    };
-    //};
-    //defer std.debug.print("memory requested {d}\n", .{debug_allocator.total_requested_bytes});
     const project = "/var/home/mp/code/openjdk-jdk11/src/";
 
     var project_dir = try std.Io.Dir.openDirAbsolute(io, project, .{ .iterate = true });
@@ -2941,37 +2933,6 @@ test "anonymous_class_with_method" {
 
 test "EvalFile.java" {
     const javaSource =
-        \\    /*
-        \\ * Copyright (c) 2010, 2013, Oracle and/or its affiliates. All rights reserved.
-        \\ *
-        \\ * Redistribution and use in source and binary forms, with or without
-        \\ * modification, are permitted provided that the following conditions
-        \\ * are met:
-        \\ *
-        \\ *   - Redistributions of source code must retain the above copyright
-        \\ *     notice, this list of conditions and the following disclaimer.
-        \\ *
-        \\ *   - Redistributions in binary form must reproduce the above copyright
-        \\ *     notice, this list of conditions and the following disclaimer in the
-        \\ *     documentation and/or other materials provided with the distribution.
-        \\ *
-        \\ *   - Neither the name of Oracle nor the names of its
-        \\ *     contributors may be used to endorse or promote products derived
-        \\ *     from this software without specific prior written permission.
-        \\ *
-        \\ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
-        \\ * IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
-        \\ * THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
-        \\ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR
-        \\ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
-        \\ * EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
-        \\ * PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
-        \\ * PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
-        \\ * LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
-        \\ * NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
-        \\ * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-        \\ */
-        \\
         \\import javax.script.ScriptEngine;
         \\import javax.script.ScriptEngineManager;
         \\
@@ -3545,7 +3506,7 @@ test "multidimensional_array_declaration" {
         \\        LocalVariableDeclaration(matrix)
         \\        BinaryOp(=)
         \\        NewExpression(new)
-        \\          Type(int)
+        \\          ArrayType(int)
         \\          Literal(3)
         \\          Literal(4)
         \\      Statement(_)
@@ -3553,7 +3514,7 @@ test "multidimensional_array_declaration" {
         \\        LocalVariableDeclaration(grid)
         \\        BinaryOp(=)
         \\        NewExpression(new)
-        \\          Type(String)
+        \\          ArrayType(String)
         \\          Literal(2)
         \\          Literal(3)
         \\          Literal(4)
@@ -3631,7 +3592,7 @@ test "multidimensional_array_enum_brackets_on_identifier" {
         \\        LocalVariableDeclaration(colors)
         \\        BinaryOp(=)
         \\        NewExpression(new)
-        \\          Type(Color)
+        \\          ArrayType(Color)
         \\          ArrayInitializer(_)
         \\            Literal(null)
         \\      Statement(_)
@@ -3646,7 +3607,7 @@ test "multidimensional_array_enum_brackets_on_identifier" {
 test "2d static array" {
     const src =
         \\class ColorClass {
-        \\static Color colorsets[][] = new Color[][] {
+        \\ static Color colorsets[][] = new Color[][] {
         \\    null,
         \\    {
         \\        Color.blue,       Color.red,
@@ -3663,7 +3624,8 @@ test "2d static array" {
         \\        translucentGreen, translucentYellow,
         \\        translucentRed,
         \\    },
-        \\}; }
+        \\ }; 
+        \\}
     ;
     const expected = "a";
     try testParse(src, expected);

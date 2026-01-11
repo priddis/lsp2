@@ -24,5 +24,5 @@ Strings are stored in the StringTable. References to strings are passed as Strin
 
 ## Boundaries
 - ✅ **Always do:** Write new files to `src/`, follow the style of surrounding code
-- ⚠️ **Ask first:** Before editing files outside the `src/` directory
+- ⚠️ **Ask first:** Before editing files other than `src/Grammar.zig`
 - 🚫 **Never do:** Commit code

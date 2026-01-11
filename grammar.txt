@@ -1,0 +1,27 @@
+CompilationUnit: OrdinaryCompilationUnit ModularCompilationUnit
+OrdinaryCompilationUnit:
+[PackageDeclaration] {ImportDeclaration} {TypeDeclaration}
+ModularCompilationUnit:
+{ImportDeclaration} ModuleDeclaration
+PackageDeclaration:
+{PackageModifier} package Identifier {. Identifier} ;
+PackageModifier:
+Annotation
+ImportDeclaration:
+SingleTypeImportDeclaration
+TypeImportOnDemandDeclaration
+SingleStaticImportDeclaration
+StaticImportOnDemandDeclaration
+SingleTypeImportDeclaration:
+import TypeName ;
+TypeImportOnDemandDeclaration:
+import PackageOrTypeName . * ;
+SingleStaticImportDeclaration:
+import static TypeName . Identifier ;
+StaticImportOnDemandDeclaration:
+import static TypeName . * ;
+TypeDeclaration:
+ClassDeclaration
+InterfaceDeclaration
+;
+
