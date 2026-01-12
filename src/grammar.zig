@@ -179,6 +179,16 @@ fn parseClassMembers(p: *Parser) void {
     }
 }
 
+fn parseStaticInitializerBlock(p: *Parser) void {
+    const lcurly_tok = p.consumeToken(.lcurly) orelse return;
+    const static_init_node = p.openParent(.StaticInitializerBlock, .empty, @intCast(lcurly_tok.offset));
+    while (!p.matchToken(.rcurly) and p.peek().type != .eof) {
+        parseStatement(p);
+    }
+    p.expectToken(.rcurly);
+    p.closeParent(static_init_node, p.last());
+}
+
 fn parseClassBody(p: *Parser) void {
     p.expectToken(.lcurly);
     parseClassMembers(p);
@@ -192,6 +202,12 @@ fn parseClassMember(p: *Parser) void {
     }
 
     const mods = collectModifiers(p);
+
+    // Check for static initializer block: static { ... }
+    if (mods.is_static and p.matchToken(.lcurly)) {
+        parseStaticInitializerBlock(p);
+        return;
+    }
 
     // Check for nested type declarations
     const tok = p.peek();
@@ -293,15 +309,8 @@ fn parseClassMember(p: *Parser) void {
                 if (p.matchToken(.lcurly)) {
                     p.addSibling(.BinaryOp, eq_tok.str, @intCast(eq_tok.offset));
                     p.advance(); // consume {
-                    // Parse array elements directly (no ArrayInitializer wrapper)
-                    if (!p.matchToken(.rcurly)) {
-                        parseExpression(p);
-                        while (p.matchToken(.comma)) {
-                            p.advance();
-                            if (p.matchToken(.rcurly)) break; // trailing comma
-                            parseExpression(p);
-                        }
-                    }
+
+                    parseArrayInitializer(p);
                     p.expectToken(.rcurly);
                 } else {
                     parseExpression(p);
@@ -360,8 +369,6 @@ fn parseThrowsClause(p: *Parser) void {
 fn parseParameterList(p: *Parser) void {
     p.expectToken(.lparen);
 
-    var param_count: u32 = 0;
-
     while (!p.matchToken(.rparen) and p.peek().type != .eof) {
         const param_tok = p.peek();
         const param_node = p.openParent(.Parameter, .empty, @intCast(param_tok.offset));
@@ -381,7 +388,6 @@ fn parseParameterList(p: *Parser) void {
         // Parse parameter name
         if (p.consumeToken(.identifier)) |name_tok| {
             p.addSibling(.LocalVariableDeclaration, name_tok.str, @intCast(name_tok.offset));
-            param_count += 1;
         }
 
         // Handle array dimensions
@@ -871,6 +877,29 @@ fn parseAssignment(p: *Parser) void {
     p.closeParent(expr_node, p.last());
 }
 
+fn parseArrayInitializer(p: *Parser) void {
+    if (p.matchToken(.rcurly)) return;
+
+    parseArrayElement(p);
+    while (p.choice(.comma)) {
+        if (p.matchToken(.rcurly)) break;
+        parseArrayElement(p);
+    }
+}
+
+fn parseArrayElement(p: *Parser) void {
+    const element_node = p.openParent(.ArrayElement, StringHandle.empty, @intCast(p.peek().offset));
+    if (p.choiceT(.lcurly)) |initializer_token| {
+        const init_node = p.openParent(.ArrayInitializer, StringHandle.empty, @intCast(initializer_token.offset));
+        parseArrayInitializer(p);
+        p.expectToken(.rcurly);
+        p.closeParent(init_node, p.last());
+    } else {
+        parseExpression(p);
+    }
+    p.closeParent(element_node, p.last());
+}
+
 fn parseExpression(p: *Parser) void {
     parseTernaryExpr(p);
 
@@ -1124,19 +1153,7 @@ fn parsePrimaryExpr(p: *Parser) void {
                     // Parse array initializer: new Type[] { expr, expr, ... }
                     const init_node = p.openParent(.ArrayInitializer, StringHandle.empty, @intCast(p.peek().offset));
                     p.expectToken(.lcurly);
-
-                    if (!p.matchToken(.rcurly)) {
-                        parseExpression(p);
-                        while (p.choice(.comma)) {
-                            if (p.matchToken(.rcurly)) {
-
-                            p.reportError(.missing_array_item, "Element missing from array");
-                                break; // trailing comma
-                            }
-                            parseExpression(p);
-                        }
-                    }
-
+                    parseArrayInitializer(p);
                     p.expectToken(.rcurly);
                     p.closeParent(init_node, p.last());
                 } else {

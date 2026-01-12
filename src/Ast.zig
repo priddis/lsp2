@@ -204,6 +204,7 @@ pub const Tag = enum(u8) {
     NewExpression,
     AnonymousClass,
     ArrayInitializer,
+    ArrayElement,
     Extends,
     Implements,
     Throws,

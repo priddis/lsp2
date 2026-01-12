@@ -8,7 +8,7 @@ const Ast = @import("Ast.zig");
 const NodeIndex = Ast.NodeIndex;
 
 const Parser = @This();
-const Grammar = @import("Grammar.zig");
+const grammar = @import("grammar.zig");
 const assert = std.debug.assert;
 
 const ParseError = struct {
@@ -43,19 +43,19 @@ pub fn parse(
         .file_name = file_name,
         .parse_errors = .empty,
     };
-    Grammar.parseFile(&parser);
+    grammar.parseFile(&parser);
     return parser.ast;
 }
 
 pub fn peek(self: *Parser) Token {
     if (self.fuel == 0) {
-        var buf: [1024 * 10]u8 = undefined;
+        var buf: [1024 * 100]u8 = undefined;
         var w = std.Io.Writer.fixed(&buf);
         self.ast.print(&w) catch @panic("Oh no!");
         const wstart = if (w.end < 1024) 0 else w.end - 1024;
 
         const t = self.tokens.peek();
-        std.debug.panic("out of fuel. Stopped on token: {s}({s}) in file {s}\nOffset:{d}\nContext:{s} {s} {s} {s} {s} {s}\n==========\n{s}\n==================\n", .{
+        std.debug.panic("Too many recursive calls without progressing. Stopped on token: {s}({s}) in file {s}\nOffset:{d}\nContext:{s} {s} {s} {s} {s} {s}\n==========\n{s}\n==================\n", .{
             @tagName(t.type),
             self.strings.toSlice(t.str),
             self.file_name,

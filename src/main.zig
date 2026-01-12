@@ -1,5 +1,5 @@
 pub fn main(init: std.process.Init) !void {
-    const gpa = init.arena;
+    const gpa = init.arena.allocator();
     defer init.arena.deinit();
     const io = init.io;
 
