@@ -32,7 +32,6 @@ pub fn build(b: *std.Build) void {
         .root_module = exe_mod,
         .filters = test_filters,
     });
-
     const run_exe_unit_tests = b.addRunArtifact(exe_unit_tests);
 
     const exe_check = b.addExecutable(.{

@@ -5,6 +5,10 @@ const StringHandle = StringTable.StringHandle;
 const State = enum {
     start,
     numeric,
+    numeric_zero,
+    numeric_hex,
+    numeric_octal,
+    numeric_binary,
     numeric_decimal,
     numeric_exponent,
     identifier,
@@ -130,7 +134,12 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 next_token = .{ .offset = i, .length = undefined, .type = .identifier, .str = undefined };
                 continue :tokenize_loop .identifier;
             },
-            '0'...'9' => {
+            '0' => {
+                next_token = .{ .offset = i, .length = undefined, .type = .number, .str = undefined };
+                i += 1;
+                continue :tokenize_loop .numeric_zero;
+            },
+            '1'...'9' => {
                 next_token = .{ .offset = i, .length = undefined, .type = .number, .str = undefined };
                 continue :tokenize_loop .numeric;
             },
@@ -294,6 +303,166 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 try tokens.append(gpa, next_token);
                 i += 1;
                 continue :tokenize_loop .start;
+            },
+            'l', 'L' => {
+                next_token.type = .number_long;
+                const token_str = text[next_token.offset .. i + 1];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset + 1;
+                try tokens.append(gpa, next_token);
+                i += 1;
+                continue :tokenize_loop .start;
+            },
+            0 => {
+                next_token.type = .number;
+                const token_str = text[next_token.offset..i];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset;
+                try tokens.append(gpa, next_token);
+                break :tokenize_loop;
+            },
+            else => {
+                next_token.type = .number;
+                const token_str = text[next_token.offset..i];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset;
+                try tokens.append(gpa, next_token);
+                continue :tokenize_loop .start;
+            },
+        },
+        .numeric_zero => switch (text[i]) {
+            'x', 'X' => {
+                i += 1;
+                continue :tokenize_loop .numeric_hex;
+            },
+            'b', 'B' => {
+                i += 1;
+                continue :tokenize_loop .numeric_binary;
+            },
+            '0'...'7' => {
+                continue :tokenize_loop .numeric_octal;
+            },
+            '8', '9' => {
+                continue :tokenize_loop .numeric;
+            },
+            '.' => {
+                if (i + 1 < text.len and std.ascii.isDigit(text[i + 1])) {
+                    i += 1;
+                    continue :tokenize_loop .numeric_decimal;
+                } else {
+                    next_token.type = .number;
+                    const token_str = text[next_token.offset..i];
+                    const handle = try string_table.put(token_str);
+                    next_token.str = handle;
+                    next_token.length = i - next_token.offset;
+                    try tokens.append(gpa, next_token);
+                    continue :tokenize_loop .start;
+                }
+            },
+            'l', 'L' => {
+                next_token.type = .number_long;
+                const token_str = text[next_token.offset .. i + 1];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset + 1;
+                try tokens.append(gpa, next_token);
+                i += 1;
+                continue :tokenize_loop .start;
+            },
+            0 => {
+                next_token.type = .number;
+                const token_str = text[next_token.offset..i];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset;
+                try tokens.append(gpa, next_token);
+                break :tokenize_loop;
+            },
+            else => {
+                next_token.type = .number;
+                const token_str = text[next_token.offset..i];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset;
+                try tokens.append(gpa, next_token);
+                continue :tokenize_loop .start;
+            },
+        },
+        .numeric_hex => switch (text[i]) {
+            '0'...'9', 'a'...'f', 'A'...'F' => {
+                i += 1;
+                continue :tokenize_loop .numeric_hex;
+            },
+            'l', 'L' => {
+                next_token.type = .number_long;
+                const token_str = text[next_token.offset .. i + 1];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset + 1;
+                try tokens.append(gpa, next_token);
+                i += 1;
+                continue :tokenize_loop .start;
+            },
+            0 => {
+                next_token.type = .number;
+                const token_str = text[next_token.offset..i];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset;
+                try tokens.append(gpa, next_token);
+                break :tokenize_loop;
+            },
+            else => {
+                next_token.type = .number;
+                const token_str = text[next_token.offset..i];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset;
+                try tokens.append(gpa, next_token);
+                continue :tokenize_loop .start;
+            },
+        },
+        .numeric_octal => switch (text[i]) {
+            '0'...'7' => {
+                i += 1;
+                continue :tokenize_loop .numeric_octal;
+            },
+            'l', 'L' => {
+                next_token.type = .number_long;
+                const token_str = text[next_token.offset .. i + 1];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset + 1;
+                try tokens.append(gpa, next_token);
+                i += 1;
+                continue :tokenize_loop .start;
+            },
+            0 => {
+                next_token.type = .number;
+                const token_str = text[next_token.offset..i];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset;
+                try tokens.append(gpa, next_token);
+                break :tokenize_loop;
+            },
+            else => {
+                next_token.type = .number;
+                const token_str = text[next_token.offset..i];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset;
+                try tokens.append(gpa, next_token);
+                continue :tokenize_loop .start;
+            },
+        },
+        .numeric_binary => switch (text[i]) {
+            '0', '1' => {
+                i += 1;
+                continue :tokenize_loop .numeric_binary;
             },
             'l', 'L' => {
                 next_token.type = .number_long;
@@ -781,6 +950,85 @@ test "basic addition" {
         .identifier,
         .plus,
         .identifier,
+        .semicolon,
+    };
+
+    const tokens = try tokenize(code, &string_table, gpa);
+    const token_types = try extract(gpa, Token, tokens.tokens.items, "type");
+    try std.testing.expectEqualSlices(TokenType, &expected, token_types);
+}
+
+test "hex literal" {
+    var debug_alloc: std.heap.DebugAllocator(.{}) = .init;
+    const gpa = debug_alloc.allocator();
+    var string_table = StringTable.init(gpa);
+
+    const code = "int x = 0xFF;\x00";
+    const expected = [_]TokenType{
+        .int_keyword,
+        .identifier,
+        .equal,
+        .number,
+        .semicolon,
+    };
+
+    const tokens = try tokenize(code, &string_table, gpa);
+    const token_types = try extract(gpa, Token, tokens.tokens.items, "type");
+    try std.testing.expectEqualSlices(TokenType, &expected, token_types);
+    try std.testing.expectEqualStrings("0xFF", string_table.toSlice(tokens.tokens.items[3].str));
+}
+
+test "octal literal" {
+    var debug_alloc: std.heap.DebugAllocator(.{}) = .init;
+    const gpa = debug_alloc.allocator();
+    var string_table = StringTable.init(gpa);
+
+    const code = "int x = 0755;\x00";
+    const expected = [_]TokenType{
+        .int_keyword,
+        .identifier,
+        .equal,
+        .number,
+        .semicolon,
+    };
+
+    const tokens = try tokenize(code, &string_table, gpa);
+    const token_types = try extract(gpa, Token, tokens.tokens.items, "type");
+    try std.testing.expectEqualSlices(TokenType, &expected, token_types);
+    try std.testing.expectEqualStrings("0755", string_table.toSlice(tokens.tokens.items[3].str));
+}
+
+test "binary literal" {
+    var debug_alloc: std.heap.DebugAllocator(.{}) = .init;
+    const gpa = debug_alloc.allocator();
+    var string_table = StringTable.init(gpa);
+
+    const code = "int x = 0b1010;\x00";
+    const expected = [_]TokenType{
+        .int_keyword,
+        .identifier,
+        .equal,
+        .number,
+        .semicolon,
+    };
+
+    const tokens = try tokenize(code, &string_table, gpa);
+    const token_types = try extract(gpa, Token, tokens.tokens.items, "type");
+    try std.testing.expectEqualSlices(TokenType, &expected, token_types);
+    try std.testing.expectEqualStrings("0b1010", string_table.toSlice(tokens.tokens.items[3].str));
+}
+
+test "hex long literal" {
+    var debug_alloc: std.heap.DebugAllocator(.{}) = .init;
+    const gpa = debug_alloc.allocator();
+    var string_table = StringTable.init(gpa);
+
+    const code = "long x = 0xDEADBEEFL;\x00";
+    const expected = [_]TokenType{
+        .long_keyword,
+        .identifier,
+        .equal,
+        .number_long,
         .semicolon,
     };
 

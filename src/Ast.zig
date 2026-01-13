@@ -183,6 +183,7 @@ pub const Tag = enum(u8) {
     Synchronized,
 
     Statement,
+    Assignment,
     LocalVariableDeclaration,
     BinaryOp,
     UnaryOp,

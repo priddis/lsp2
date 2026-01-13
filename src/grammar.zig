@@ -307,7 +307,7 @@ fn parseClassMember(p: *Parser) void {
             if (p.consumeToken(.equal)) |eq_tok| {
                 // Check if this is an array initializer {1, 2, 3}
                 if (p.matchToken(.lcurly)) {
-                    p.addSibling(.BinaryOp, eq_tok.str, @intCast(eq_tok.offset));
+                    p.addSibling(.Assignment, eq_tok.str, @intCast(eq_tok.offset));
                     p.advance(); // consume {
 
                     parseArrayInitializer(p);
@@ -418,9 +418,9 @@ fn parseBlock(p: *Parser) void {
 
 fn parseStatement(p: *Parser) void {
     const tok = p.peek();
-    if (tok.type == .eof) return;
 
     switch (tok.type) {
+        .eof => return,
         .lcurly => parseBlock(p),
         .if_keyword => parseIfStatement(p),
         .for_keyword => parseForStatement(p),
@@ -468,6 +468,7 @@ fn parseStatement(p: *Parser) void {
             p.closeParent(assert_node, p.last());
         },
         .synchronized_keyword => parseSynchronizedStatement(p),
+        .semicolon => return,
         else => parseAssignment(p), //Local variable
     }
 }
@@ -823,7 +824,7 @@ fn parseAssignment(p: *Parser) void {
         const type_node_idx = p.ast.last();
 
         // Parse variable name
-        const name_tok = p.consumeToken(.identifier).?;
+        const name_tok = p.consumeToken(.identifier) orelse return;
         p.addSibling(.LocalVariableDeclaration, name_tok.str, @intCast(name_tok.offset));
 
         // Handle array brackets after identifier (e.g., String names[])
@@ -841,9 +842,8 @@ fn parseAssignment(p: *Parser) void {
         }
 
         // Optional initializer - parse the full expression (including assignment)
-        if (p.choice(.equal)) {
-            // Add BinaryOp for the assignment
-            p.addSibling(.BinaryOp, p.tokens.tokens.items[p.tokens.index - 1].str, @intCast(p.tokens.tokens.items[p.tokens.index - 1].offset));
+        if (p.choiceT(.equal)) |assignment_token| {
+            p.addSibling(.Assignment, assignment_token.str, @intCast(assignment_token.offset));
 
             // Check if this is an array initializer {1, 2, 3}
             if (p.choiceT(.lcurly)) |initializer_token| {
@@ -907,7 +907,7 @@ fn parseExpression(p: *Parser) void {
     if (p.peek().isAssignment()) {
         const op_tok = p.peek();
         p.advance();
-        p.addSibling(.BinaryOp, op_tok.str, @intCast(op_tok.offset));
+        p.addSibling(.Assignment, op_tok.str, @intCast(op_tok.offset));
         parseTernaryExpr(p);
     }
 }
@@ -944,11 +944,10 @@ fn parseAndExpr(p: *Parser) void {
 fn parseEqualityExpr(p: *Parser) void {
     pelationalExpr(p);
 
-    const tok_type = p.peek().type;
-    if (tok_type == .equalequal or tok_type == .notequal) {
-        const op_tok = p.peek();
+    const token = p.peek();
+    if (token.type == .equalequal or token.type == .notequal) {
+        p.addSibling(.BinaryOp, token.str, @intCast(token.offset));
         p.advance();
-        p.addSibling(.BinaryOp, op_tok.str, @intCast(op_tok.offset));
         pelationalExpr(p);
     }
 }
@@ -1189,7 +1188,13 @@ fn parsePrimaryExpr(p: *Parser) void {
                 p.addSibling(.Identifier, tok.str, @intCast(tok.offset));
             }
         },
-        else => {},
+        .semicolon => {
+            p.advance();
+            return;
+        },
+        else => {
+            //std.debug,panic("unkown token typ for expression, {s}\n", .{p.peek().type});
+        },
     }
 }
 

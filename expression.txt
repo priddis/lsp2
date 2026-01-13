@@ -1,0 +1,71 @@
+#[x] denotes zero or one occurrences of x.
+#{x} denotes zero or more occurrences of x.
+#(x | y) means one of either x or y.
+
+Expression: 
+    Expression1 [AssignmentOperator Expression1]
+
+AssignmentOperator: 
+    = 
+    +=
+    -= 
+    *=
+    /=
+    &=
+    |=
+    ^=
+    %=
+    <<=
+    >>=
+    >>>=
+
+Expression1: 
+    Expression2 [Expression1Rest]
+
+Expression1Rest: 
+    ? Expression : Expression1
+
+Expression2:
+    Expression3 [Expression2Rest]
+
+Expression2Rest:
+    { InfixOp Expression3 }
+    instanceof Type
+
+InfixOp: 
+    || 
+    &&
+    |
+    ^
+    &
+    ==
+    !=
+    <
+    >
+    <=
+    >=
+    <<
+    >>
+    >>>
+    +
+    -
+    *
+    /
+    %
+
+Expression3: 
+    PrefixOp Expression3
+    ( (Expression | Type) ) Expression3
+    Primary { Selector } { PostfixOp }
+
+PrefixOp: 
+    ++
+    --
+    !
+    ~
+    +
+    -
+
+PostfixOp: 
+    ++
+    --
