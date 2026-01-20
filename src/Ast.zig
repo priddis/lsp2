@@ -146,7 +146,7 @@ fn isClassDecl(tag: Ast.Tag) bool {
 
 fn isMethodDecl(tag: Ast.Tag) bool {
     return switch (tag) {
-        .PublicMethodDecl, .PublicAbstractMethodDecl, .PublicStaticMethodDecl, .PrivateMethodDecl, .PrivateAbstractMethodDecl, .PrivateStaticMethodDecl, .DefaultMethodDecl, .DefaultAbstractMethodDecl, .DefaultStaticMethodDecl, .ProtectedMethodDecl, .ProtectedAbstractMethodDecl, .ProtectedStaticMethodDecl => true,
+        .PublicMethodDecl, .PublicAbstractMethodDecl, .PublicStaticMethodDecl, .PrivateMethodDecl, .PrivateAbstractMethodDecl, .PrivateStaticMethodDecl, .DefaultMethodDecl, .DefaultAbstractMethodDecl, .DefaultStaticMethodDecl, .ProtectedMethodDecl, .ProtectedAbstractMethodDecl, .ProtectedStaticMethodDecl, .PublicInterfaceDefaultMethodDecl, .InterfaceDefaultMethodDecl => true,
         else => false,
     };
 }
@@ -165,6 +165,7 @@ pub const Tag = enum(u8) {
     // One or more Statements
     Block,
     Return,
+    Yield,
     If,
     ForLoop,
     EnhancedForLoop,
@@ -208,6 +209,7 @@ pub const Tag = enum(u8) {
     ArrayElement,
     Extends,
     Implements,
+    Permits,
     Throws,
 
     // Types & Parameters
@@ -247,6 +249,8 @@ pub const Tag = enum(u8) {
     ProtectedMethodDecl,
     ProtectedAbstractMethodDecl,
     ProtectedStaticMethodDecl,
+    PublicInterfaceDefaultMethodDecl,
+    InterfaceDefaultMethodDecl,
 
     PublicFieldDecl,
     PublicAbstractFieldDecl,
@@ -279,12 +283,24 @@ pub const Tag = enum(u8) {
     ProtectedInterfaceDecl,
     ProtectedAbstractInterfaceDecl,
 
+    PublicAnnotationDecl,
+    PrivateAnnotationDecl,
+    DefaultAnnotationDecl,
+    ProtectedAnnotationDecl,
+
     PublicEnumDecl,
     PrivateEnumDecl,
     DefaultEnumDecl,
     ProtectedEnumDecl,
 
     EnumConstant,
+
+    // Records (Java 16+)
+    PublicRecordDecl,
+    PrivateRecordDecl,
+    DefaultRecordDecl,
+    ProtectedRecordDecl,
+    RecordComponent,
 };
 
 const StringTable = @import("StringTable.zig");

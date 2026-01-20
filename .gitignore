@@ -1,2 +1,4 @@
 .zig-cache
 zig-out
+elasticsearch/
+openjdk-jdk11/

@@ -1,9 +1,13 @@
 pub fn main(init: std.process.Init) !void {
     const gpa = init.arena.allocator();
-    defer init.arena.deinit();
-    const io = init.io;
-
-    const project = "/var/home/mp/code/openjdk-jdk11/src/";
+    //defer init.arena.deinit();
+    //const io = init.io;
+    //var threaded = std.Io.Threaded.init(gpa, .{ .environ = init.minimal.environ });
+    var io_single_threaded = std.Io.Threaded.init_single_threaded; //threaded.io();
+    const io = io_single_threaded.io();
+    //var stdoutbuf: [1024]u8 = undefined;
+    //const stdoutw = std.Io.File.stdout().writer(io, &stdoutbuf);
+    const project = "/var/home/mp/parser/openjdk-jdk11/";
 
     var project_dir = try std.Io.Dir.openDirAbsolute(io, project, .{ .iterate = true });
     defer project_dir.close(io);
@@ -12,17 +16,20 @@ pub fn main(init: std.process.Init) !void {
     defer string_table.deinit();
 
     var walker = try project_dir.walk(gpa);
+    var stats: AstStats = .init;
     while (walker.next(io) catch |e| std.debug.panic("Error walking {s}\n", .{@errorName(e)})) |entry| {
         if (entry.kind == .file and
             entry.basename.len > 5 and
             std.mem.eql(u8, ".java", entry.basename[entry.basename.len - 5 ..]))
         {
-            std.debug.print("{s} {s}\n", .{ entry.path, entry.basename });
+            //std.debug.print("{s} {s}\n", .{ entry.path, entry.basename });
             const source_file_text: [:0]const u8 = @ptrCast(entry.dir.readFileAllocOptions(io, entry.basename, gpa, .unlimited, .@"1", 0) catch |e| std.debug.panic("Could not read file {s} because {s}", .{ entry.path, @errorName(e) }));
 
             //const uri = try std.mem.concat(gpa, u8, &.{ "file://", project, "/", entry.path }); //TODO, use fs.join function
-            const ast = try Parser.parse(source_file_text, &string_table, gpa, entry.basename);
-            _ = ast;
+            const ast = try Parser.parse(source_file_text, &string_table, gpa, entry.path);
+            stats.add(ast);
+            //try ast.print(stdoutw);
+            break;
         }
         //if (entry.kind == .directory) {
         //    const rlpath = try std.fs.path.relative(gpa, project, entry.path);
@@ -30,7 +37,46 @@ pub fn main(init: std.process.Init) !void {
         //    std.debug.print("watching directory {s}\n", .{rlpathz});
         //}
     }
+    std.debug.print("Memory usage {d}mb\n", .{Units.mb(init.arena.queryCapacity())});
+    std.debug.print("String table bytes {d}mb\n", .{Units.mb(string_table.string_bytes.capacity * @sizeOf(usize))});
+    std.debug.print("String table meta {d}mb\n", .{Units.mb(string_table.string_table.capacity() * @sizeOf(u32))});
+    stats.print();
 }
+
+pub const AstStats = struct {
+    node_count: u64,
+    capacity: u64,
+    edges: u64,
+    count: u64,
+
+    pub const init: AstStats = .{ .node_count = 0, .capacity = 0, .edges = 0, .count = 0 };
+
+    pub fn add(this: *AstStats, ast: Ast) void {
+        this.node_count += ast.nodes.len;
+        this.capacity += ast.nodes.capacity;
+        this.edges += ast.children_lengths.capacity();
+        this.count += 1;
+    }
+
+    pub fn print(stats: AstStats) void {
+        std.debug.print("AST nodes {d}\n", .{stats.node_count});
+        std.debug.print(
+            "AST node bytes {d}mb\n",
+            .{Units.mb(stats.node_count * (@sizeOf(Ast.Tag) + @sizeOf(StringTable.StringHandle) + @sizeOf(u32)))},
+        );
+        const node_countf: f32 = @floatFromInt(stats.node_count);
+        const ast_countf: f32 = @floatFromInt(stats.count);
+        std.debug.print(
+            "Average nodes {d}\n",
+            .{node_countf / ast_countf},
+        );
+        std.debug.print("edges {d}\n", .{stats.edges});
+        std.debug.print(
+            "edge bytes {d}\n",
+            .{stats.edges * (@sizeOf(Ast.NodeIndex) + @sizeOf(u32))},
+        );
+    }
+};
 
 fn split_tokenize(buf: []const u8, string_table: *StringTable) !void {
     var spliterator = std.mem.splitScalar(u8, buf, ' ');
@@ -2042,6 +2088,32 @@ test "constructor" {
     try testParse(javaSource, expected);
 }
 
+test "constructor_with_throws" {
+    const javaSource =
+        \\public class FileReader {
+        \\    public FileReader(String path) throws IOException {
+        \\        System.out.println(path);
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(FileReader)
+        \\  PublicMethodDecl(FileReader)
+        \\    Parameter(_)
+        \\      Type(String)
+        \\      LocalVariableDeclaration(path)
+        \\    Throws(throws)
+        \\      Identifier(IOException)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Identifier(System)
+        \\        FieldAccess(out)
+        \\        MethodCall(println)
+        \\          Identifier(path)
+    ;
+    try testParse(javaSource, expected);
+}
+
 test "try_catch_finally" {
     const javaSource =
         \\public class TryTest {
@@ -2967,13 +3039,11 @@ test "EvalFile.java" {
         \\      Identifier(Exception)
         \\    Block({)
         \\      Statement(_)
-        \\      Statement(_)
         \\        Type(ScriptEngineManager)
         \\        LocalVariableDeclaration(factory)
         \\        Assignment(=)
         \\        NewExpression(new)
         \\          Type(ScriptEngineManager)
-        \\      Statement(_)
         \\      Statement(_)
         \\        Type(ScriptEngine)
         \\        LocalVariableDeclaration(engine)
@@ -3315,11 +3385,16 @@ test "array_initializer_with_literals" {
         \\        LocalVariableDeclaration(nums)
         \\        Assignment(=)
         \\        ArrayInitializer(_)
-        \\          Literal(1)
-        \\          Literal(2)
-        \\          Literal(3)
-        \\          Literal(4)
-        \\          Literal(5)
+        \\          ArrayElement(_)
+        \\            Literal(1)
+        \\          ArrayElement(_)
+        \\            Literal(2)
+        \\          ArrayElement(_)
+        \\            Literal(3)
+        \\          ArrayElement(_)
+        \\            Literal(4)
+        \\          ArrayElement(_)
+        \\            Literal(5)
     ;
     try testParse(javaSource, expected);
 }
@@ -3706,15 +3781,940 @@ test "static field assigned with parenthesized expression" {
     const expected =
         \\DefaultClassDecl(ParenthesizedFieldExpression)
         \\  Type(int)
-        \\  StaticDefaultFieldDeclaration(a)
-        \\  Assignment(=)
-        \\  Expression(_)
-        \\    Expression(_)
-        \\      Literal(10)
-        \\      BinaryOp(-)
-        \\      Literal(1)
+        \\  DefaultStaticFieldDecl(a)
+        \\    Literal(10)
+        \\    BinaryOp(-)
+        \\    Literal(1)
+        \\    BinaryOp(+)
+        \\    Literal(1)
     ;
     try testParse(src, expected);
+}
+
+test "super constructor" {
+    const src =
+        \\class LinkedList{
+        \\ public LinkedList(int size) {
+        \\  super(size);
+        \\ }
+        \\}
+    ;
+    const expected =
+        \\DefaultClassDecl(LinkedList)
+        \\  PublicMethodDecl(LinkedList)
+        \\    Parameter(_)
+        \\      Type(int)
+        \\      LocalVariableDeclaration(size)
+        \\    Block({)
+        \\      Statement(_)
+        \\        SuperExpression(super)
+        \\          Identifier(size)
+    ;
+    try testParse(src, expected);
+}
+test "local class declaration" {
+    const src =
+        \\public class Main {
+        \\public static void main(String args[]) {
+        \\    class DemoInstVarsAccessorImpl extends DemoInstVarsAccessorImplBase {
+        \\        private volatile JCheckBoxMenuItem ccthreadCB;
+        \\        public void setCcthreadCB(JCheckBoxMenuItem ccthreadCB) {
+        \\            this.ccthreadCB = ccthreadCB;
+        \\        }
+        \\        @Override
+        \\        public JCheckBoxMenuItem getCcthreadCB() {
+        \\            return ccthreadCB;
+        \\        }
+        \\    }
+        \\    DemoInstVarsAccessorImpl demoInstVars = new DemoInstVarsAccessorImpl();
+        \\    final DemoGroup group = new DemoGroup(args[0], demoInstVars);
+        \\    JFrame f = new JFrame("Java2D(TM) Demo - DemoGroup");
+        \\    f.addWindowListener(new WindowAdapter() {
+        \\        @Override
+        \\        public void windowClosing(WindowEvent e) {
+        \\            System.exit(0);
+        \\        }
+        \\        @Override
+        \\        public void windowDeiconified(WindowEvent e) {
+        \\            group.setup(false);
+        \\        }
+        \\        @Override
+        \\        public void windowIconified(WindowEvent e) {
+        \\            group.shutDown(group.getPanel());
+        \\        }
+        \\    });
+        \\}}
+    ;
+    const expected =
+        \\PublicClassDecl(Main)
+        \\  Type(void)
+        \\  PublicStaticMethodDecl(main)
+        \\    Parameter(_)
+        \\      Type(String)
+        \\      LocalVariableDeclaration(args)
+        \\    Block({)
+        \\      DefaultClassDecl(DemoInstVarsAccessorImpl)
+        \\        Extends(extends)
+        \\          Identifier(DemoInstVarsAccessorImplBase)
+        \\        Type(JCheckBoxMenuItem)
+        \\        PrivateFieldDecl(ccthreadCB)
+        \\        Type(void)
+        \\        PublicMethodDecl(setCcthreadCB)
+        \\          Parameter(_)
+        \\            Type(JCheckBoxMenuItem)
+        \\            LocalVariableDeclaration(ccthreadCB)
+        \\          Block({)
+        \\            Statement(_)
+        \\              ThisExpression(this)
+        \\              FieldAccess(ccthreadCB)
+        \\              Assignment(=)
+        \\              Identifier(ccthreadCB)
+        \\        Annotation(Override)
+        \\        Type(JCheckBoxMenuItem)
+        \\        PublicMethodDecl(getCcthreadCB)
+        \\          Block({)
+        \\            Return(return)
+        \\              Identifier(ccthreadCB)
+        \\      Statement(_)
+        \\        Type(DemoInstVarsAccessorImpl)
+        \\        LocalVariableDeclaration(demoInstVars)
+        \\        Assignment(=)
+        \\        NewExpression(new)
+        \\          Type(DemoInstVarsAccessorImpl)
+        \\      Statement(_)
+        \\        Type(DemoGroup)
+        \\        LocalVariableDeclaration(group)
+        \\        Assignment(=)
+        \\        NewExpression(new)
+        \\          Type(DemoGroup)
+        \\          Identifier(args)
+        \\          ArrayAccess([)
+        \\            Literal(0)
+        \\          Identifier(demoInstVars)
+        \\      Statement(_)
+        \\        Type(JFrame)
+        \\        LocalVariableDeclaration(f)
+        \\        Assignment(=)
+        \\        NewExpression(new)
+        \\          Type(JFrame)
+        \\          Literal(Java2D(TM) Demo - DemoGroup)
+        \\      Statement(_)
+        \\        Identifier(f)
+        \\        MethodCall(addWindowListener)
+        \\          NewExpression(new)
+        \\            Type(WindowAdapter)
+        \\            AnonymousClass(_)
+        \\              Annotation(Override)
+        \\              Type(void)
+        \\              PublicMethodDecl(windowClosing)
+        \\                Parameter(_)
+        \\                  Type(WindowEvent)
+        \\                  LocalVariableDeclaration(e)
+        \\                Block({)
+        \\                  Statement(_)
+        \\                    Identifier(System)
+        \\                    MethodCall(exit)
+        \\                      Literal(0)
+        \\              Annotation(Override)
+        \\              Type(void)
+        \\              PublicMethodDecl(windowDeiconified)
+        \\                Parameter(_)
+        \\                  Type(WindowEvent)
+        \\                  LocalVariableDeclaration(e)
+        \\                Block({)
+        \\                  Statement(_)
+        \\                    Identifier(group)
+        \\                    MethodCall(setup)
+        \\                      Literal(false)
+        \\              Annotation(Override)
+        \\              Type(void)
+        \\              PublicMethodDecl(windowIconified)
+        \\                Parameter(_)
+        \\                  Type(WindowEvent)
+        \\                  LocalVariableDeclaration(e)
+        \\                Block({)
+        \\                  Statement(_)
+        \\                    Identifier(group)
+        \\                    MethodCall(shutDown)
+        \\                      Identifier(group)
+        \\                      MethodCall(getPanel)
+    ;
+    try testParse(src, expected);
+}
+
+test "lambda_simple" {
+    const src =
+        \\public class Lambda {
+        \\    public void test() {
+        \\        Function f = x -> x + 1;
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Lambda)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(Function)
+        \\        LocalVariableDeclaration(f)
+        \\        Assignment(=)
+        \\        LambdaExpression(_)
+        \\          Parameter(_)
+        \\            Identifier(x)
+        \\          Identifier(x)
+        \\          BinaryOp(+)
+        \\          Literal(1)
+    ;
+    try testParse(src, expected);
+}
+
+test "lambda_empty_params" {
+    const src =
+        \\public class Lambda {
+        \\    public void test() {
+        \\        Runnable r = () -> doSomething();
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Lambda)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(Runnable)
+        \\        LocalVariableDeclaration(r)
+        \\        Assignment(=)
+        \\        LambdaExpression(_)
+        \\          MethodCall(doSomething)
+    ;
+    try testParse(src, expected);
+}
+
+test "lambda_parenthesized" {
+    const src =
+        \\public class Lambda {
+        \\    public void test() {
+        \\        Function f = (x) -> x * 2;
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Lambda)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(Function)
+        \\        LocalVariableDeclaration(f)
+        \\        Assignment(=)
+        \\        LambdaExpression(_)
+        \\          Parameter(_)
+        \\            Identifier(x)
+        \\          Identifier(x)
+        \\          BinaryOp(*)
+        \\          Literal(2)
+    ;
+    try testParse(src, expected);
+}
+
+test "lambda_multiple_params" {
+    const src =
+        \\public class Lambda {
+        \\    public void test() {
+        \\        BiFunction bf = (x, y) -> x + y;
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Lambda)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(BiFunction)
+        \\        LocalVariableDeclaration(bf)
+        \\        Assignment(=)
+        \\        LambdaExpression(_)
+        \\          Parameter(_)
+        \\            Identifier(x)
+        \\          Parameter(_)
+        \\            Identifier(y)
+        \\          Identifier(x)
+        \\          BinaryOp(+)
+        \\          Identifier(y)
+    ;
+    try testParse(src, expected);
+}
+
+test "lambda_typed_params" {
+    const src =
+        \\public class Lambda {
+        \\    public void test() {
+        \\        Function f = (int x) -> x + 1;
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Lambda)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(Function)
+        \\        LocalVariableDeclaration(f)
+        \\        Assignment(=)
+        \\        LambdaExpression(_)
+        \\          Parameter(_)
+        \\            Type(int)
+        \\            Identifier(x)
+        \\          Identifier(x)
+        \\          BinaryOp(+)
+        \\          Literal(1)
+    ;
+    try testParse(src, expected);
+}
+
+test "lambda_block_body" {
+    const src =
+        \\public class Lambda {
+        \\    public void test() {
+        \\        Function f = (x) -> { return x; };
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Lambda)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(Function)
+        \\        LocalVariableDeclaration(f)
+        \\        Assignment(=)
+        \\        LambdaExpression(_)
+        \\          Parameter(_)
+        \\            Identifier(x)
+        \\          Block({)
+        \\            Return(return)
+        \\              Identifier(x)
+    ;
+    try testParse(src, expected);
+}
+
+test "lambda_as_argument" {
+    const src =
+        \\public class Lambda {
+        \\    public void test() {
+        \\        list.forEach(x -> process(x));
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Lambda)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Identifier(list)
+        \\        MethodCall(forEach)
+        \\          LambdaExpression(_)
+        \\            Parameter(_)
+        \\              Identifier(x)
+        \\            MethodCall(process)
+        \\              Identifier(x)
+    ;
+    try testParse(src, expected);
+}
+
+test "lambda_nested_blocks" {
+    const src =
+        \\public class Lambda {
+        \\    public void test() {
+        \\        Function f = (x) -> {
+        \\            if (x > 0) {
+        \\                return x;
+        \\            } else {
+        \\                return -x;
+        \\            }
+        \\        };
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Lambda)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(Function)
+        \\        LocalVariableDeclaration(f)
+        \\        Assignment(=)
+        \\        LambdaExpression(_)
+        \\          Parameter(_)
+        \\            Identifier(x)
+        \\          Block({)
+        \\            If(if)
+        \\              Identifier(x)
+        \\              BinaryOp(>)
+        \\              Literal(0)
+        \\              Block({)
+        \\                Return(return)
+        \\                  Identifier(x)
+        \\              Block({)
+        \\                Return(return)
+        \\                  UnaryOp(-)
+        \\                  Identifier(x)
+    ;
+    try testParse(src, expected);
+}
+
+test "nested_block_in_method" {
+    const src =
+        \\public class Test {
+        \\    public void test() {
+        \\        int x = 1;
+        \\        {
+        \\            int y = 2;
+        \\            x = y;
+        \\        }
+        \\        int z = x;
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Test)
+        \\  Type(void)
+        \\  PublicMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(x)
+        \\        Assignment(=)
+        \\        Literal(1)
+        \\      Block({)
+        \\        Statement(_)
+        \\          Type(int)
+        \\          LocalVariableDeclaration(y)
+        \\          Assignment(=)
+        \\          Literal(2)
+        \\        Statement(_)
+        \\          Identifier(x)
+        \\          Assignment(=)
+        \\          Identifier(y)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(z)
+        \\        Assignment(=)
+        \\        Identifier(x)
+    ;
+    try testParse(src, expected);
+}
+
+test "Two statement for loop" {
+    const src =
+        \\public class Test {
+        \\public String getServername(X509Certificate peerCert) {
+        \\    for (Iterator<List<?>> itr = subjAltNames.iterator(); itr.hasNext(); ) {
+        \\        List<?> next = itr.next();
+        \\    }
+        \\    return null;
+        \\}
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Test)
+        \\  Type(String)
+        \\  PublicMethodDecl(getServername)
+        \\    Parameter(_)
+        \\      Type(X509Certificate)
+        \\      LocalVariableDeclaration(peerCert)
+        \\    Block({)
+        \\      ForLoop(for)
+        \\        Statement(_)
+        \\          GenericType(Iterator)
+        \\            Type(?)
+        \\            Type(List)
+        \\          LocalVariableDeclaration(itr)
+        \\          Assignment(=)
+        \\          Identifier(subjAltNames)
+        \\          MethodCall(iterator)
+        \\        Identifier(itr)
+        \\        MethodCall(hasNext)
+        \\        Block({)
+        \\          Statement(_)
+        \\            GenericType(List)
+        \\              Type(?)
+        \\            LocalVariableDeclaration(next)
+        \\            Assignment(=)
+        \\            Identifier(itr)
+        \\            MethodCall(next)
+        \\      Return(return)
+        \\        Literal(null)
+    ;
+    try testParse(src, expected);
+}
+
+test "Interface default method" {
+    const src =
+        \\public interface Foo {
+        \\    default void bar() {
+        \\        return;
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicInterfaceDecl(Foo)
+        \\  Type(void)
+        \\  InterfaceDefaultMethodDecl(bar)
+        \\    Block({)
+        \\      Return(return)
+    ;
+    try testParse(src, expected);
+}
+
+test "Annotation type declaration" {
+    const src =
+        \\public @interface Deprecated {
+        \\    String since() default "";
+        \\    boolean forRemoval() default false;
+        \\}
+    ;
+    const expected =
+        \\PublicAnnotationDecl(Deprecated)
+        \\  Type(String)
+        \\  AnnotationElement(since)
+        \\    Literal()
+        \\  Type(boolean)
+        \\  AnnotationElement(forRemoval)
+        \\    Literal(false)
+    ;
+    try testParse(src, expected);
+}
+
+test "Interface extends generic type" {
+    const src =
+        \\public interface ProcessHandle extends Comparable<ProcessHandle> {
+        \\}
+    ;
+    const expected =
+        \\PublicInterfaceDecl(ProcessHandle)
+        \\  Extends(extends)
+        \\    GenericType(Comparable)
+        \\      Type(ProcessHandle)
+    ;
+    try testParse(src, expected);
+}
+
+test "Qualified annotation name" {
+    const src =
+        \\public class Foo {
+        \\    @jdk.internal.vm.annotation.Contended("tlr")
+        \\    int x;
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Foo)
+        \\  Annotation(Contended)
+        \\    Literal(tlr)
+        \\  Type(int)
+        \\  DefaultFieldDecl(x)
+    ;
+    try testParse(src, expected);
+}
+
+test "Wildcard extends" {
+    const src =
+        \\public class Foo {
+        \\Class<? extends T> foo(Outer<T,K>.Inner bar) { }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Foo)
+        \\  GenericType(Class)
+        \\    Type(?)
+        \\    Type(T)
+        \\  DefaultMethodDecl(foo)
+        \\    Parameter(_)
+        \\      GenericType(Outer)
+        \\        Type(T)
+        \\        Type(K)
+        \\      LocalVariableDeclaration(bar)
+        \\    Block({)
+    ;
+    try testParse(src, expected);
+}
+
+test "Varargs parameter" {
+    const src =
+        \\public class Foo {
+        \\void bar(List<String>... args) { }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Foo)
+        \\  Type(void)
+        \\  DefaultMethodDecl(bar)
+        \\    Parameter(_)
+        \\      GenericType(List)
+        \\        Type(String)
+        \\      LocalVariableDeclaration(args)
+        \\    Block({)
+    ;
+    try testParse(src, expected);
+}
+
+test "Annotation array literal" {
+    const src =
+        \\public class Foo {
+        \\@SuppressWarnings({"unchecked", "deprecation"})
+        \\void bar() { }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Foo)
+        \\  Annotation(SuppressWarnings)
+        \\    Literal(unchecked)
+        \\    Literal(deprecation)
+        \\  Type(void)
+        \\  DefaultMethodDecl(bar)
+        \\    Block({)
+    ;
+    try testParse(src, expected);
+}
+
+test "Complex expressions in array brackets" {
+    const src =
+        \\public class ArrayExprTest {
+        \\    void test() {
+        \\        int x = arr[i + 1];
+        \\        int y = matrix[row * 2][col - offset];
+        \\        int z = new int[size * 2];
+        \\        String[] data = new String[count + buffer];
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(ArrayExprTest)
+        \\  Type(void)
+        \\  DefaultMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(x)
+        \\        Assignment(=)
+        \\        Identifier(arr)
+        \\        ArrayAccess([)
+        \\          Identifier(i)
+        \\          BinaryOp(+)
+        \\          Literal(1)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(y)
+        \\        Assignment(=)
+        \\        Identifier(matrix)
+        \\        ArrayAccess([)
+        \\          Identifier(row)
+        \\          BinaryOp(*)
+        \\          Literal(2)
+        \\        ArrayAccess([)
+        \\          Identifier(col)
+        \\          BinaryOp(-)
+        \\          Identifier(offset)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(z)
+        \\        Assignment(=)
+        \\        NewExpression(new)
+        \\          ArrayType(int)
+        \\          Identifier(size)
+        \\          BinaryOp(*)
+        \\          Literal(2)
+        \\      Statement(_)
+        \\        ArrayType(String)
+        \\        LocalVariableDeclaration(data)
+        \\        Assignment(=)
+        \\        NewExpression(new)
+        \\          ArrayType(String)
+        \\          Identifier(count)
+        \\          BinaryOp(+)
+        \\          Identifier(buffer)
+    ;
+    try testParse(src, expected);
+}
+
+test "Runtime annotation" {
+    const src =
+        \\class Test {
+        \\@Target(ElementType.METHOD)
+        \\@Retention(RetentionPolicy.RUNTIME)
+        \\@interface Compiled {
+        \\}
+        \\}
+    ;
+    const expected =
+        \\DefaultClassDecl(Test)
+        \\  Annotation(Target)
+        \\    Identifier(ElementType)
+        \\  Annotation(Retention)
+        \\    Identifier(RetentionPolicy)
+        \\  DefaultAnnotationDecl(Compiled)
+    ;
+    try testParse(src, expected);
+}
+
+test "Dollar sign in identifier" {
+    const src =
+        \\public class Foo {
+        \\int $var;
+        \\int var$name;
+        \\int $$;
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Foo)
+        \\  Type(int)
+        \\  DefaultFieldDecl($var)
+        \\  Type(int)
+        \\  DefaultFieldDecl(var$name)
+        \\  Type(int)
+        \\  DefaultFieldDecl($$)
+    ;
+    try testParse(src, expected);
+}
+
+test "Shift operators" {
+    const src =
+        \\public class Test {
+        \\    void test() {
+        \\        int a = x << 2;
+        \\        int b = y >> 3;
+        \\        int c = z >>> 4;
+        \\        x <<= 1;
+        \\        y >>= 2;
+        \\        z >>>= 3;
+        \\    }
+        \\}
+    ;
+    const expected =
+        \\PublicClassDecl(Test)
+        \\  Type(void)
+        \\  DefaultMethodDecl(test)
+        \\    Block({)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(a)
+        \\        Assignment(=)
+        \\        Identifier(x)
+        \\        BinaryOp(<<)
+        \\        Literal(2)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(b)
+        \\        Assignment(=)
+        \\        Identifier(y)
+        \\        BinaryOp(>>)
+        \\        Literal(3)
+        \\      Statement(_)
+        \\        Type(int)
+        \\        LocalVariableDeclaration(c)
+        \\        Assignment(=)
+        \\        Identifier(z)
+        \\        BinaryOp(>>>)
+        \\        Literal(4)
+        \\      Statement(_)
+        \\        Identifier(x)
+        \\        Assignment(<<=)
+        \\        Literal(1)
+        \\      Statement(_)
+        \\        Identifier(y)
+        \\        Assignment(>>=)
+        \\        Literal(2)
+        \\      Statement(_)
+        \\        Identifier(z)
+        \\        Assignment(>>>=)
+        \\        Literal(3)
+    ;
+    try testParse(src, expected);
+}
+
+test "generic return" {
+    const src =
+        \\class Comparators {
+        \\static <K> Spliterator<K> keySpliteratorFor(NavigableMap<K,?> m) {
+        \\    if (m instanceof TreeMap) {
+        \\        @SuppressWarnings("unchecked") TreeMap<K,Object> t =
+        \\            (TreeMap<K,Object>) m;
+        \\        return t.keySpliterator();
+        \\    }
+        \\    if (m instanceof DescendingSubMap) {
+        \\        @SuppressWarnings("unchecked") DescendingSubMap<K,?> dm =
+        \\            (DescendingSubMap<K,?>) m;
+        \\        TreeMap<K,?> tm = dm.m;
+        \\        if (dm == tm.descendingMap) {
+        \\            @SuppressWarnings("unchecked") TreeMap<K,Object> t =
+        \\                (TreeMap<K,Object>) tm;
+        \\            return t.descendingKeySpliterator();
+        \\        }
+        \\    }
+        \\    @SuppressWarnings("unchecked") NavigableSubMap<K,?> sm =
+        \\        (NavigableSubMap<K,?>) m;
+        \\    return sm.keySpliterator();
+        \\}
+        \\private class Enumerator<T> implements Enumeration<T>, Iterator<T> {
+        \\    final Entry<?,?>[] table = Hashtable.this.table;
+        \\
+        \\}}
+    ;
+    // Just verify it parses without crashing
+    const gpa = std.testing.allocator;
+    var string_table = StringTable.init(gpa);
+    defer string_table.deinit();
+    var ast = try Parser.parse(src, &string_table, gpa, "test.java");
+    defer ast.deinit();
+}
+
+test "var as a field name" {
+    const src =
+        \\class Test {
+        \\      int var = 5;
+        \\}
+    ;
+    const gpa = std.testing.allocator;
+    var string_table = StringTable.init(gpa);
+    defer string_table.deinit();
+    var ast = try Parser.parse(src, &string_table, gpa, "test.java");
+    defer ast.deinit();
+}
+
+test "var as a local variable name" {
+    const src =
+        \\class Test {
+        \\    void method() {
+        \\        int var = 5;
+        \\        String var2 = "test";
+        \\    }
+        \\}
+    ;
+    const gpa = std.testing.allocator;
+    var string_table = StringTable.init(gpa);
+    defer string_table.deinit();
+    var ast = try Parser.parse(src, &string_table, gpa, "test.java");
+    defer ast.deinit();
+}
+
+test "var keyword comprehensive" {
+    const src =
+        \\class Test {
+        \\    int var = 10;
+        \\    void method() {
+        \\        String var = "hello";
+        \\        int x = var.length();
+        \\    }
+        \\}
+    ;
+    const gpa = std.testing.allocator;
+    var string_table = StringTable.init(gpa);
+    defer string_table.deinit();
+    var ast = try Parser.parse(src, &string_table, gpa, "test.java");
+    defer ast.deinit();
+}
+
+test "c-style array return type" {
+    const src =
+        \\class Test {
+        \\    public short getIndexArray()[] {
+        \\        return indices;
+        \\    }
+        \\    public int getMatrix()[][] {
+        \\        return matrix;
+        \\    }
+        \\}
+    ;
+    const gpa = std.testing.allocator;
+    var string_table = StringTable.init(gpa);
+    defer string_table.deinit();
+    var ast = try Parser.parse(src, &string_table, gpa, "test.java");
+    defer ast.deinit();
+}
+
+test "for loop with ternary operator" {
+    const src =
+        \\class Test {
+        \\    void method() {
+        \\for (WatchEvent.Kind<?> event: events) {
+        \\    if (event == StandardWatchEventKinds.ENTRY_CREATE) {
+        \\        mask |= IN_CREATE | IN_MOVED_TO;
+        \\        continue;
+        \\    }
+        \\    if (event == StandardWatchEventKinds.ENTRY_DELETE) {
+        \\        mask |= IN_DELETE | IN_MOVED_FROM;
+        \\        continue;
+        \\    }
+        \\    if (event == StandardWatchEventKinds.ENTRY_MODIFY) {
+        \\        mask |= IN_MODIFY | IN_ATTRIB;
+        \\        continue;
+        \\    }
+        \\}
+        \\        for(in=basicLength>0 ? basicLength+1 : 0; in<srcLength; /* no op */) {
+        \\            destLength+=cpLength;
+        \\            ++i;
+        \\        }
+        \\        result.append(dest, 0, destLength);
+        \\        return result;
+        \\    }
+        \\}
+    ;
+    const gpa = std.testing.allocator;
+    var string_table = StringTable.init(gpa);
+    defer string_table.deinit();
+    var ast = try Parser.parse(src, &string_table, gpa, "test.java");
+    defer ast.deinit();
+}
+
+test "ConsoleReader" {
+    const src =
+        \\class ConsoleReader {
+        \\@Getter(attributes = Attribute.NOT_ENUMERABLE | Attribute.NOT_WRITABLE | Attribute.NOT_CONFIGURABLE)
+        \\public ConsoleReader(final @Nullable String appName, final InputStream in, final OutputStream out, final @Nullable Terminal term) throws IOException {
+        \\try (var scannerIOContext = new ScannerIOContext(scanner)) {
+        \\    run(scannerIOContext);
+        \\}
+        \\    this(appName, in, out, term, null);
+        \\}}
+    ;
+    const gpa = std.testing.allocator;
+    var string_table = StringTable.init(gpa);
+    defer string_table.deinit();
+    var ast = try Parser.parse(src, &string_table, gpa, "test.java");
+    defer ast.deinit();
+}
+test "Annotation def with void.class" {
+    const src =
+        \\public @interface MethodSpec {
+        \\    /**
+        \\     * The class in which the method is declared. If not specified, the annotated class is used as
+        \\     * the declaring class.
+        \\     */
+        \\    Class<?> declaringClass() default MethodSpec.class;
+        \\
+        \\    /**
+        \\     * The name of the method.
+        \\     */
+        \\    String name();
+        \\
+        \\    /**
+        \\     * The types of the method's parameters. If not specified, then the {@linkplain #name() name} is
+        \\     * expected to be unique within the declaring class.
+        \\     */
+        \\    Class<?>[] parameters() default {void.class}; }
+    ;
+    const gpa = std.testing.allocator;
+    var string_table = StringTable.init(gpa);
+    defer string_table.deinit();
+    var ast = try Parser.parse(src, &string_table, gpa, "test.java");
+    defer ast.deinit();
 }
 
 const std = @import("std");
@@ -3725,3 +4725,4 @@ const Ast = @import("Ast.zig");
 const Snapshot = @import("Snapshot.zig");
 const Config = @import("Config.zig");
 const snap = Snapshot.snap;
+const Units = @import("Units.zig");

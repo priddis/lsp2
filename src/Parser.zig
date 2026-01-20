@@ -49,13 +49,11 @@ pub fn parse(
 
 pub fn peek(self: *Parser) Token {
     if (self.fuel == 0) {
-        var buf: [1024 * 100]u8 = undefined;
-        var w = std.Io.Writer.fixed(&buf);
-        self.ast.print(&w) catch @panic("Oh no!");
-        const wstart = if (w.end < 1024) 0 else w.end - 1024;
+        var w = std.Io.Writer.Allocating.init(self.gpa);
+        self.ast.print(&w.writer) catch @panic("writer failed");
 
         const t = self.tokens.peek();
-        std.debug.panic("Too many recursive calls without progressing. Stopped on token: {s}({s}) in file {s}\nOffset:{d}\nContext:{s} {s} {s} {s} {s} {s}\n==========\n{s}\n==================\n", .{
+        std.debug.panic("Too many recursive calls without progressing. Stopped on token: {s}({s}) in file {s}\nOffset:{d}\nContext:{s} {s} {s} {s} {s} {s}\n", .{
             @tagName(t.type),
             self.strings.toSlice(t.str),
             self.file_name,
@@ -66,7 +64,7 @@ pub fn peek(self: *Parser) Token {
             self.strings.toSlice(self.tokens.peekRight(2).str),
             self.strings.toSlice(self.tokens.peekRight(3).str),
             self.strings.toSlice(self.tokens.peekRight(4).str),
-            buf[wstart..w.end],
+            //w.written(),
         });
     }
     self.fuel -= 1;
@@ -199,10 +197,6 @@ pub fn openParent(self: *Parser, tag: Ast.Tag, value: StringHandle, offset: u32)
     return self.ast.last();
 }
 
-pub fn last(self: *Parser) NodeIndex {
-    return self.ast.last();
-}
-
 /// Child Nodes in the AST are contiguous in the ast array after the parent.
 /// This method connects the parent and the last child node. It can then be assumed all nodes between the
 /// parent and last child are also descendants of the same parent.
@@ -213,4 +207,8 @@ pub fn closeParent(self: *Parser, parent: NodeIndex, child: NodeIndex) void {
         parent,
         @intFromEnum(child) - @intFromEnum(parent),
     ) catch std.debug.panic("Out of memory, cannot close parent\n", .{});
+}
+
+pub fn last(self: *Parser) NodeIndex {
+    return self.ast.last();
 }

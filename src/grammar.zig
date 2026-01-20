@@ -8,6 +8,28 @@ const Ast = @import("Ast.zig");
 const NodeIndex = Ast.NodeIndex;
 const Parser = @import("Parser.zig");
 
+/// Check if current token is the contextual keyword "record"
+fn isRecordKeyword(p: *Parser) bool {
+    const tok = p.peek();
+    if (tok.type != .identifier) return false;
+    const name = p.strings.toSlice(tok.str);
+    return std.mem.eql(u8, name, "record");
+}
+
+fn isPermitsKeyword(p: *Parser) bool {
+    const tok = p.peek();
+    if (tok.type != .identifier) return false;
+    const name = p.strings.toSlice(tok.str);
+    return std.mem.eql(u8, name, "permits");
+}
+
+fn isYieldKeyword(p: *Parser) bool {
+    const tok = p.peek();
+    if (tok.type != .identifier) return false;
+    const name = p.strings.toSlice(tok.str);
+    return std.mem.eql(u8, name, "yield");
+}
+
 pub fn parseFile(p: *Parser) void {
     // Package declaration (optional)
     parsePackageDecl(p);
@@ -54,7 +76,19 @@ fn parseImportDecl(p: *Parser) void {
 fn parseAnnotation(p: *Parser) void {
     p.expectToken(.at);
     const annotation_tok = p.consumeToken(.identifier) orelse return;
-    const annotation_node = p.openParent(.Annotation, annotation_tok.str, @intCast(annotation_tok.offset));
+    var last_tok = annotation_tok;
+
+    // Handle qualified annotation names like @jdk.internal.vm.annotation.Contended
+    while (p.matchToken(.dot)) {
+        p.advance();
+        if (p.consumeToken(.identifier)) |ident| {
+            last_tok = ident;
+        } else {
+            break;
+        }
+    }
+
+    const annotation_node = p.openParent(.Annotation, last_tok.str, @intCast(last_tok.offset));
 
     // Check for annotation arguments
     if (p.matchToken(.lparen)) {
@@ -97,6 +131,22 @@ fn parseAnnotationValue(p: *Parser) void {
             p.advance();
             p.addSibling(.Literal, tok.str, @intCast(tok.offset));
         },
+        .minus => {
+            // Negative number: -1, -3.14, etc.
+            p.advance();
+            if (p.peek().type == .number or p.peek().type == .number_long or
+                p.peek().type == .number_double or p.peek().type == .number_float)
+            {
+                const num_tok = p.peek();
+                p.advance();
+                p.addSibling(.Literal, num_tok.str, @intCast(num_tok.offset));
+            }
+        },
+        .bang => {
+            // Negated value: !BOUND, !EXPERT, etc.
+            p.advance();
+            parseAnnotationValue(p);
+        },
         .doublequote => {
             p.advance();
             if (p.matchToken(.string_literal)) {
@@ -113,12 +163,46 @@ fn parseAnnotationValue(p: *Parser) void {
             p.advance();
             p.addSibling(.Literal, tok.str, @intCast(tok.offset));
         },
-        .identifier => {
+        .char_literal => {
             p.advance();
+            p.addSibling(.Literal, tok.str, @intCast(tok.offset));
+        },
+        // Primitive type class literals: void.class, int.class, int[].class, int[][][].class, etc.
+        .void_keyword, .int_keyword, .long_keyword, .float_keyword, .double_keyword, .boolean_keyword, .byte_keyword, .char_keyword, .short_keyword => {
+            p.advance();
+            // Handle array brackets for primitive array types
+            while (p.matchToken(.lbracket) and p.matchTokenRight(.rbracket, 1)) {
+                p.advance(); // consume [
+                p.advance(); // consume ]
+            }
+            // Handle .class
+            if (p.matchToken(.dot) and p.matchTokenRight(.class_keyword, 1)) {
+                p.advance(); // consume dot
+                p.advance(); // consume class keyword
+            }
+            p.addSibling(.Identifier, tok.str, @intCast(tok.offset));
+        },
+        .identifier => {
+            // Handle qualified names like ElementType.METHOD or Foo.class or Foo[].class
+            p.advance();
+            while (p.matchToken(.dot) and (p.matchTokenRight(.identifier, 1) or p.matchTokenRight(.class_keyword, 1))) {
+                p.advance(); // consume dot
+                p.advance(); // consume identifier or class keyword
+            }
+            // Handle array type class literals: Obj[].class
+            while (p.matchToken(.lbracket) and p.matchTokenRight(.rbracket, 1)) {
+                p.advance(); // consume [
+                p.advance(); // consume ]
+            }
+            // Handle .class after array brackets
+            if (p.matchToken(.dot) and p.matchTokenRight(.class_keyword, 1)) {
+                p.advance(); // consume dot
+                p.advance(); // consume class keyword
+            }
             p.addSibling(.Identifier, tok.str, @intCast(tok.offset));
         },
         .lbracket => {
-            // Array literal in annotation
+            // Array literal in annotation (alternative syntax)
             p.advance();
             while (!p.matchToken(.rbracket) and p.peek().type != .eof) {
                 parseAnnotationValue(p);
@@ -128,7 +212,28 @@ fn parseAnnotationValue(p: *Parser) void {
             }
             p.expectToken(.rbracket);
         },
+        .lcurly => {
+            // Array literal in annotation: @Foo({"a", "b"})
+            p.advance();
+            while (!p.matchToken(.rcurly) and p.peek().type != .eof) {
+                parseAnnotationValue(p);
+                if (p.peek().type != .rcurly) {
+                    _ = p.consumeToken(.comma);
+                }
+            }
+            p.expectToken(.rcurly);
+        },
+        .at => {
+            // Nested annotation: @Foo({@Bar, @Baz})
+            parseAnnotation(p);
+        },
         else => {},
+    }
+
+    // Handle binary operators (e.g., string concatenation with +, bitwise OR with |, multiplication *, division /)
+    while (p.matchToken(.plus) or p.matchToken(.pipe) or p.matchToken(.star) or p.matchToken(.slash)) {
+        p.advance();
+        parseAnnotationValue(p);
     }
 }
 
@@ -141,6 +246,15 @@ fn parseTypeDeclaration(p: *Parser) void {
         .class_keyword => parseClassDeclaration(p, mods),
         .interface_keyword => parseInterfaceDeclaration(p, mods),
         .enum_keyword => parseEnumDeclaration(p, mods),
+        .at_interface_keyword => parseAnnotationDeclaration(p, mods),
+        .identifier => {
+            // Check for contextual keyword "record"
+            if (isRecordKeyword(p)) {
+                parseRecordDeclaration(p, mods);
+            } else {
+                p.advance();
+            }
+        },
         else => p.advance(),
     }
 }
@@ -152,9 +266,18 @@ fn parseClassDeclaration(p: *Parser, mods: Modifiers) void {
     const tag = mods.getClassTag();
     const class_node = p.openParent(tag, name_tok.str, @intCast(name_tok.offset));
 
+    // Skip generic type parameters: class Foo<T, U extends Bar>
+    if (p.matchToken(.lessthan)) {
+        skipTypeParameters(p);
+    }
+
     // Optional: extends clause
     if (p.consumeToken(.extends_keyword)) |extends_tok| {
         const extends_node = p.openParent(.Extends, extends_tok.str, @intCast(extends_tok.offset));
+        // Skip type annotations on superclass (e.g., extends @TypeAnno Thread)
+        while (p.matchToken(.at)) {
+            parseAnnotation(p);
+        }
         parseQualifiedNameWithGenerics(p);
         p.closeParent(extends_node, p.last());
     }
@@ -162,11 +285,31 @@ fn parseClassDeclaration(p: *Parser, mods: Modifiers) void {
     // Optional: implements clause
     if (p.consumeToken(.implements_keyword)) |implements_tok| {
         const implements_node = p.openParent(.Implements, implements_tok.str, @intCast(implements_tok.offset));
+        // Skip type annotations on interface (e.g., implements @TypeAnno Runnable)
+        while (p.matchToken(.at)) {
+            parseAnnotation(p);
+        }
+        parseQualifiedNameWithGenerics(p);
+        while (p.consumeToken(.comma) != null) {
+            // Skip type annotations on additional interfaces
+            while (p.matchToken(.at)) {
+                parseAnnotation(p);
+            }
+            parseQualifiedNameWithGenerics(p);
+        }
+        p.closeParent(implements_node, p.last());
+    }
+
+    // Optional: permits clause (sealed classes, Java 17+)
+    if (isPermitsKeyword(p)) {
+        const permits_tok = p.peek();
+        p.advance();
+        const permits_node = p.openParent(.Permits, permits_tok.str, @intCast(permits_tok.offset));
         parseQualifiedNameWithGenerics(p);
         while (p.consumeToken(.comma) != null) {
             parseQualifiedNameWithGenerics(p);
         }
-        p.closeParent(implements_node, p.last());
+        p.closeParent(permits_node, p.last());
     }
 
     parseClassBody(p);
@@ -189,6 +332,16 @@ fn parseStaticInitializerBlock(p: *Parser) void {
     p.closeParent(static_init_node, p.last());
 }
 
+fn parseInstanceInitializerBlock(p: *Parser) void {
+    const lcurly_tok = p.consumeToken(.lcurly) orelse return;
+    const init_node = p.openParent(.InitializerBlock, .empty, @intCast(lcurly_tok.offset));
+    while (!p.matchToken(.rcurly) and p.peek().type != .eof) {
+        parseStatement(p);
+    }
+    p.expectToken(.rcurly);
+    p.closeParent(init_node, p.last());
+}
+
 fn parseClassBody(p: *Parser) void {
     p.expectToken(.lcurly);
     parseClassMembers(p);
@@ -196,6 +349,12 @@ fn parseClassBody(p: *Parser) void {
 }
 
 fn parseClassMember(p: *Parser) void {
+    // Handle empty declarations (bare semicolons)
+    if (p.matchToken(.semicolon)) {
+        p.advance();
+        return;
+    }
+
     // Parse annotations first
     while (p.matchToken(.at)) {
         parseAnnotation(p);
@@ -209,6 +368,12 @@ fn parseClassMember(p: *Parser) void {
         return;
     }
 
+    // Check for instance initializer block: { ... }
+    if (p.matchToken(.lcurly)) {
+        parseInstanceInitializerBlock(p);
+        return;
+    }
+
     // Check for nested type declarations
     const tok = p.peek();
     if (tok.type != .eof) {
@@ -216,8 +381,24 @@ fn parseClassMember(p: *Parser) void {
             .class_keyword => return parseClassDeclaration(p, mods),
             .interface_keyword => return parseInterfaceDeclaration(p, mods),
             .enum_keyword => return parseEnumDeclaration(p, mods),
+            .at_interface_keyword => return parseAnnotationDeclaration(p, mods),
             else => {},
         }
+        // Check for contextual keyword "record"
+        if (isRecordKeyword(p)) {
+            return parseRecordDeclaration(p, mods);
+        }
+    }
+
+    // Skip method-level generic type parameters: <T extends Foo, U>
+    if (p.matchToken(.lessthan)) {
+        skipTypeParameters(p);
+    }
+
+    // Parse annotations that appear after modifiers but before the type
+    // e.g., public final native @PolymorphicSignature Object get(...)
+    while (p.matchToken(.at)) {
+        parseAnnotation(p);
     }
 
     // Check if this could be a constructor (identifier followed by lparen)
@@ -250,15 +431,37 @@ fn parseClassMember(p: *Parser) void {
     // Parse return type (or field type)
     parseType(p);
     const return_type_tag = p.ast.getTag(p.last());
-    if (return_type_tag != .Type and return_type_tag != .ArrayType) {
+    if (return_type_tag != .Type and return_type_tag != .ArrayType and return_type_tag != .GenericType) {
         return;
     }
 
     // Remember the index of the type node
     const type_node_idx = p.ast.last();
 
+    // Handle type annotations on array dimensions: boolean @Anno1 [] @Anno2 [] fieldName
+    // Skip annotations followed by [] pairs before the identifier
+    while (p.matchToken(.at) or p.matchToken(.lbracket)) {
+        if (p.matchToken(.at)) {
+            parseAnnotation(p);
+        } else if (p.matchToken(.lbracket)) {
+            p.advance();
+            p.expectToken(.rbracket);
+            // Mark as array type
+            const type_idx = @intFromEnum(type_node_idx);
+            const tag = p.ast.nodes.items(.tag)[type_idx];
+            if (tag == .Type or tag == .GenericType) {
+                p.ast.nodes.items(.tag)[type_idx] = .ArrayType;
+            }
+        }
+    }
+
     // Get the member name
-    const name_tok = p.consumeToken(.identifier) orelse return;
+    // var is a valid identifier, sealed can be used as method/field name
+    if (p.peek().type != .identifier and p.peek().type != .var_keyword and p.peek().type != .sealed_keyword) {
+        return;
+    }
+    const name_tok = p.peek();
+    p.advance();
 
     // Check for array brackets after identifier (e.g., String names[])
     // This happens before checking for lparen (method) vs field
@@ -282,6 +485,21 @@ fn parseClassMember(p: *Parser) void {
 
         parseParameterList(p);
 
+        // Handle C-style array brackets after parameter list (e.g., short getArray()[])
+        // This is an alternative syntax for declaring array return types
+        if (p.peek().type == .lbracket) {
+            while (p.peek().type == .lbracket) {
+                p.advance();
+                p.expectToken(.rbracket);
+            }
+            // Change the return type node to ArrayType
+            const type_idx = @intFromEnum(type_node_idx);
+            const tag = p.ast.nodes.items(.tag)[type_idx];
+            if (tag == .Type or tag == .GenericType) {
+                p.ast.nodes.items(.tag)[type_idx] = .ArrayType;
+            }
+        }
+
         // Handle throws clause
         if (p.matchToken(.throws_keyword)) {
             parseThrowsClause(p);
@@ -298,7 +516,9 @@ fn parseClassMember(p: *Parser) void {
     } else {
         // Field declaration(s) - can have multiple comma-separated fields with same type
         // The type has already been parsed above
+        // Supports: Shape shapes[], txShapes[]; or int x, y, z;
         var current_field_tok = name_tok;
+
         loop: while (true) {
             const field_tag = mods.getFieldTag();
             const field_node = p.openParent(field_tag, current_field_tok.str, @intCast(current_field_tok.offset));
@@ -321,11 +541,17 @@ fn parseClassMember(p: *Parser) void {
 
             // Check for comma (multiple declarations with same type)
             if (p.consumeToken(.comma) != null) {
-                // Parse next field name - need to re-add the type for each field
                 if (p.consumeToken(.identifier)) |next_name_tok| {
-                    // Re-parse the same type for the next field
-                    parseType(p);
                     current_field_tok = next_name_tok;
+
+                    // Check for array brackets after this field's identifier (e.g., txShapes[])
+                    if (p.peek().type == .lbracket) {
+                        while (p.peek().type == .lbracket) {
+                            p.advance();
+                            p.expectToken(.rbracket);
+                        }
+                    }
+                    // Type is shared by all fields in the declaration, don't re-add it
                     continue :loop;
                 }
             }
@@ -346,6 +572,11 @@ fn parseThrowsClause(p: *Parser) void {
 
     // Parse exception types separated by commas
     while (true) {
+        // Skip type annotations on exception types (e.g., @TypeAnno RuntimeException)
+        while (p.matchToken(.at)) {
+            parseAnnotation(p);
+        }
+
         if (p.consumeToken(.identifier)) |exc_tok| {
             p.addSibling(.Identifier, exc_tok.str, @intCast(exc_tok.offset));
 
@@ -373,21 +604,44 @@ fn parseParameterList(p: *Parser) void {
         const param_tok = p.peek();
         const param_node = p.openParent(.Parameter, .empty, @intCast(param_tok.offset));
 
-        // Skip parameter modifiers (final, etc)
-        while (p.matchToken(.final_keyword) or p.matchToken(.volatile_keyword)) {
-            p.advance();
+        // Parse parameter annotations and modifiers (can be interleaved)
+        while (p.matchToken(.at) or p.matchToken(.final_keyword) or p.matchToken(.volatile_keyword)) {
+            if (p.matchToken(.at)) {
+                parseAnnotation(p);
+            } else {
+                p.advance();
+            }
         }
 
         // Parse parameter type
         parseType(p);
         const last_tag = p.ast.getTag(p.last());
-        if (last_tag != .Type and last_tag != .ArrayType) {
+        if (last_tag != .Type and last_tag != .ArrayType and last_tag != .GenericType) {
             break;
         }
 
-        // Parse parameter name
-        if (p.consumeToken(.identifier)) |name_tok| {
+        // Handle varargs: Type... name
+        if (p.matchToken(.dot) and p.matchTokenRight(.dot, 1) and p.matchTokenRight(.dot, 2)) {
+            p.advance(); // skip first dot
+            p.advance(); // skip second dot
+            p.advance(); // skip third dot
+        }
+
+        // Parse parameter name (var and sealed are valid as parameter names)
+        // Also handle receiver parameters: this or Outer.this
+        if (p.peek().type == .identifier or p.peek().type == .var_keyword or p.peek().type == .sealed_keyword) {
+            const name_tok = p.peek();
+            p.advance();
+            // Check for receiver parameter: Outer.this
+            if (p.matchToken(.dot) and p.matchTokenRight(.this_keyword, 1)) {
+                p.advance(); // consume dot
+                p.advance(); // consume this
+            }
             p.addSibling(.LocalVariableDeclaration, name_tok.str, @intCast(name_tok.offset));
+        } else if (p.matchToken(.this_keyword)) {
+            // Simple receiver parameter: this
+            const this_tok = p.consumeToken(.this_keyword).?;
+            p.addSibling(.LocalVariableDeclaration, this_tok.str, @intCast(this_tok.offset));
         }
 
         // Handle array dimensions
@@ -417,6 +671,12 @@ fn parseBlock(p: *Parser) void {
 }
 
 fn parseStatement(p: *Parser) void {
+    // Parse annotations first
+    while (p.matchToken(.at)) {
+        parseAnnotation(p);
+    }
+
+    const mods = collectModifiers(p);
     const tok = p.peek();
 
     switch (tok.type) {
@@ -427,6 +687,9 @@ fn parseStatement(p: *Parser) void {
         .while_keyword => parseWhileStatement(p),
         .do_keyword => parseDoWhileStatement(p),
         .switch_keyword => parseSwitchStatement(p),
+        .class_keyword => parseClassDeclaration(p, mods),
+        .interface_keyword => parseInterfaceDeclaration(p, mods),
+        .enum_keyword => parseEnumDeclaration(p, mods),
         .return_keyword => {
             const ret_tok = p.consumeToken(.return_keyword).?;
             const ret_node = p.openParent(.Return, ret_tok.str, @intCast(ret_tok.offset));
@@ -456,6 +719,7 @@ fn parseStatement(p: *Parser) void {
         .continue_keyword => {
             const cont_tok = p.consumeToken(.continue_keyword).?;
             p.addSibling(.Continue, cont_tok.str, @intCast(cont_tok.offset));
+            _ = p.consumeToken(.identifier); // optional label
             p.expectToken(.semicolon);
         },
         .assert_keyword => {
@@ -468,7 +732,28 @@ fn parseStatement(p: *Parser) void {
             p.closeParent(assert_node, p.last());
         },
         .synchronized_keyword => parseSynchronizedStatement(p),
-        .semicolon => return,
+        .semicolon => {
+            p.advance(); // consume empty statement
+        },
+        .identifier => {
+            // Check for contextual keywords
+            if (isYieldKeyword(p)) {
+                // yield statement in switch expressions (Java 12+)
+                const yield_tok = p.peek();
+                p.advance();
+                const yield_node = p.openParent(.Yield, yield_tok.str, @intCast(yield_tok.offset));
+
+                parseExpression(p);
+                p.expectToken(.semicolon);
+
+                p.closeParent(yield_node, p.last());
+            } else if (isRecordKeyword(p)) {
+                // Local record declaration (Java 16+)
+                parseRecordDeclaration(p, mods);
+            } else {
+                parseAssignment(p);
+            }
+        },
         else => parseAssignment(p), //Local variable
     }
 }
@@ -493,8 +778,12 @@ fn parseIfStatement(p: *Parser) void {
 fn isEnhancedForLoop(p: *Parser) bool {
     // Look ahead to detect enhanced for by searching for a colon at paren depth 0
     // Limited to 30 tokens ahead to avoid fuel exhaustion
+    // Need to distinguish from ternary operators (? :) which also have colons
+    // Also need to ignore ? inside generic types like List<?>
     var offset: usize = 0;
     var paren_depth: u32 = 0;
+    var angle_depth: u32 = 0; // Track generic type parameters <...>
+    var question_depth: u32 = 0; // Track ternary operators at current paren depth
     while (offset < 30) {
         const tok = p.peekRight(offset);
         if (tok.type == .eof) break;
@@ -504,8 +793,18 @@ fn isEnhancedForLoop(p: *Parser) bool {
         } else if (tok.type == .rparen) {
             if (paren_depth == 0) break; // End of for parameter list
             paren_depth -= 1;
+        } else if (tok.type == .lessthan) {
+            angle_depth += 1;
+        } else if (tok.type == .greaterthan and angle_depth > 0) {
+            angle_depth -= 1;
+        } else if (tok.type == .question and paren_depth == 0 and angle_depth == 0) {
+            question_depth += 1; // Found ? at depth 0 outside generics, expect matching :
         } else if (tok.type == .colon and paren_depth == 0) {
-            return true; // Found colon at depth 0, this is enhanced for
+            if (question_depth > 0) {
+                question_depth -= 1; // This : matches a ?, part of ternary
+            } else {
+                return true; // Found colon at depth 0 with no matching ?, this is enhanced for
+            }
         } else if (tok.type == .semicolon and paren_depth == 0) {
             return false; // Found semicolon at depth 0, this is traditional for
         }
@@ -587,15 +886,45 @@ fn parseInitializer(p: *Parser) void {
     var is_declaration = false;
 
     if (p.peek().isTypeOrIdentifier()) {
-        const next_tok = p.peekRight(1);
+        var lookahead: usize = 1;
+
+        // Skip over generic type parameters <...> if present
+        if (p.peekRight(lookahead).type == .lessthan) {
+            lookahead += 1;
+            var depth: u32 = 1;
+            while (depth > 0 and lookahead < 50) {
+                const tok_type = p.peekRight(lookahead).type;
+                if (tok_type == .lessthan) {
+                    depth += 1;
+                } else if (tok_type == .greaterthan) {
+                    depth -= 1;
+                } else if (tok_type == .rshift) {
+                    if (depth >= 2) {
+                        depth -= 2;
+                    } else {
+                        break; // Shift operator, not generic closing
+                    }
+                } else if (tok_type == .urshift) {
+                    if (depth >= 3) {
+                        depth -= 3;
+                    } else {
+                        break; // Shift operator, not generic closing
+                    }
+                } else if (tok_type == .eof or tok_type == .semicolon) {
+                    break;
+                }
+                lookahead += 1;
+            }
+        }
+
+        const next_tok = p.peekRight(lookahead);
         // Check: type identifier, or type [] identifier, or type [] [] identifier, etc.
         if (next_tok.type == .lbracket) {
             // Look further ahead for an identifier after the brackets
-            var lookahead: usize = 1;
-            while (lookahead < 10 and p.peekRight(lookahead).type == .lbracket) {
-                lookahead += 2; // skip [ and ]
+            while (lookahead < 60 and p.peekRight(lookahead).type == .lbracket) {
+                lookahead += 1; // skip [
                 if (p.peekRight(lookahead).type != .rbracket) break;
-                lookahead += 1;
+                lookahead += 1; // skip ]
             }
             // Check if we found an identifier after the brackets
             if (p.peekRight(lookahead).type == .identifier) {
@@ -607,20 +936,37 @@ fn parseInitializer(p: *Parser) void {
     }
 
     if (is_declaration) {
-        // Local variable declaration
+        // Local variable declaration(s) - may have multiple comma-separated
         const stmt_node = p.openParent(.Statement, .empty, @intCast(p.peek().offset));
         parseType(p);
-        const name_tok = p.consumeToken(.identifier).?;
-        p.addSibling(.LocalVariableDeclaration, name_tok.str, @intCast(name_tok.offset));
 
+        // Parse first variable
+        var name_tok = p.consumeToken(.identifier).?;
+        p.addSibling(.LocalVariableDeclaration, name_tok.str, @intCast(name_tok.offset));
         if (p.matchToken(.equal)) {
             parseExpression(p);
         }
+
+        // Handle comma-separated declarations with same type
+        while (p.consumeToken(.comma) != null) {
+            name_tok = p.consumeToken(.identifier) orelse break;
+            p.addSibling(.LocalVariableDeclaration, name_tok.str, @intCast(name_tok.offset));
+            if (p.matchToken(.equal)) {
+                parseExpression(p);
+            }
+        }
+
         p.closeParent(stmt_node, p.last());
     } else {
-        // Expression
+        // Expression(s) - may have multiple comma-separated
         const stmt_node = p.openParent(.Statement, .empty, @intCast(p.peek().offset));
         parseExpression(p);
+
+        // Handle comma-separated expressions
+        while (p.consumeToken(.comma) != null) {
+            parseExpression(p);
+        }
+
         p.closeParent(stmt_node, p.last());
     }
 }
@@ -677,10 +1023,21 @@ fn parseSwitchStatement(p: *Parser) void {
             const case_node = p.openParent(.CaseBlock, case_tok.str, @intCast(case_tok.offset));
 
             parseExpression(p);
-            p.expectToken(.colon);
 
-            while (!p.matchToken(.case_keyword) and !p.matchToken(.default_keyword) and !p.matchToken(.rcurly) and p.peek().type != .eof) {
-                parseStatement(p);
+            // Handle both traditional colon and arrow syntax
+            if (p.matchToken(.arrow)) {
+                p.advance(); // consume arrow
+                // Arrow syntax: single expression/statement or block
+                if (p.matchToken(.lcurly)) {
+                    parseBlock(p);
+                } else {
+                    parseStatement(p);
+                }
+            } else {
+                p.expectToken(.colon);
+                while (!p.matchToken(.case_keyword) and !p.matchToken(.default_keyword) and !p.matchToken(.rcurly) and p.peek().type != .eof) {
+                    parseStatement(p);
+                }
             }
 
             p.closeParent(case_node, p.last());
@@ -688,9 +1045,19 @@ fn parseSwitchStatement(p: *Parser) void {
             const default_tok = p.consumeToken(.default_keyword).?;
             const default_node = p.openParent(.DefaultBlock, default_tok.str, @intCast(default_tok.offset));
 
-            p.expectToken(.colon);
-            while (!p.matchToken(.case_keyword) and !p.matchToken(.default_keyword) and !p.matchToken(.rcurly) and p.peek().type != .eof) {
-                parseStatement(p);
+            // Handle both traditional colon and arrow syntax
+            if (p.matchToken(.arrow)) {
+                p.advance(); // consume arrow
+                if (p.matchToken(.lcurly)) {
+                    parseBlock(p);
+                } else {
+                    parseStatement(p);
+                }
+            } else {
+                p.expectToken(.colon);
+                while (!p.matchToken(.case_keyword) and !p.matchToken(.default_keyword) and !p.matchToken(.rcurly) and p.peek().type != .eof) {
+                    parseStatement(p);
+                }
             }
             p.closeParent(default_node, p.last());
         } else {
@@ -702,9 +1069,49 @@ fn parseSwitchStatement(p: *Parser) void {
     p.closeParent(switch_node, p.last());
 }
 
+fn parseTryResourceSpecification(p: *Parser) void {
+    p.expectToken(.lparen);
+
+    // Parse resources: Type name = expr; Type name = expr; ...
+    while (!p.matchToken(.rparen) and p.peek().type != .eof) {
+        // Skip annotations and modifiers (final, etc.)
+        while (p.matchToken(.at) or p.matchToken(.final_keyword)) {
+            if (p.matchToken(.at)) {
+                parseAnnotation(p);
+            } else {
+                p.advance();
+            }
+        }
+
+        // Parse resource: Type name = expression
+        parseType(p);
+
+        if (p.consumeToken(.identifier)) |name_tok| {
+            p.addSibling(.LocalVariableDeclaration, name_tok.str, @intCast(name_tok.offset));
+        }
+
+        if (p.matchToken(.equal)) {
+            p.advance();
+            parseExpression(p);
+        }
+
+        // Resources separated by semicolon
+        if (!p.matchToken(.rparen)) {
+            _ = p.consumeToken(.semicolon);
+        }
+    }
+
+    p.expectToken(.rparen);
+}
+
 fn parseTryStatement(p: *Parser) void {
     const try_tok = p.consumeToken(.try_keyword).?;
     const try_node = p.openParent(.Try, try_tok.str, @intCast(try_tok.offset));
+
+    // Handle try-with-resources: try (Resource r = ...) { }
+    if (p.matchToken(.lparen)) {
+        parseTryResourceSpecification(p);
+    }
 
     parseBlock(p);
 
@@ -824,7 +1231,12 @@ fn parseAssignment(p: *Parser) void {
         const type_node_idx = p.ast.last();
 
         // Parse variable name
-        const name_tok = p.consumeToken(.identifier) orelse return;
+        // var is a valid identifier
+        if (p.peek().type != .identifier and p.peek().type != .var_keyword) {
+            return;
+        }
+        const name_tok = p.peek();
+        p.advance();
         p.addSibling(.LocalVariableDeclaration, name_tok.str, @intCast(name_tok.offset));
 
         // Handle array brackets after identifier (e.g., String names[])
@@ -848,17 +1260,7 @@ fn parseAssignment(p: *Parser) void {
             // Check if this is an array initializer {1, 2, 3}
             if (p.choiceT(.lcurly)) |initializer_token| {
                 const init_node = p.openParent(.ArrayInitializer, StringHandle.empty, @intCast(initializer_token.offset));
-                // Parse array elements
-                if (!p.matchToken(.rcurly)) {
-                    parseExpression(p);
-                    while (p.choice(.comma)) {
-                        if (p.matchToken(.rcurly)) {
-                            p.reportError(.missing_array_item, "Element missing from array");
-                            break; // trailing comma
-                        }
-                        parseExpression(p);
-                    }
-                }
+                parseArrayInitializer(p);
                 p.expectToken(.rcurly);
                 p.closeParent(init_node, p.last());
             } else {
@@ -900,304 +1302,6 @@ fn parseArrayElement(p: *Parser) void {
     p.closeParent(element_node, p.last());
 }
 
-fn parseExpression(p: *Parser) void {
-    parseTernaryExpr(p);
-
-    // Assignment operators
-    if (p.peek().isAssignment()) {
-        const op_tok = p.peek();
-        p.advance();
-        p.addSibling(.Assignment, op_tok.str, @intCast(op_tok.offset));
-        parseTernaryExpr(p);
-    }
-}
-
-fn parseTernaryExpr(p: *Parser) void {
-    parseOrExpr(p);
-
-    if (p.choiceT(.question)) |op_tok| {
-        p.addSibling(.TernaryOp, op_tok.str, @intCast(op_tok.offset));
-        parseExpression(p);
-        p.expectToken(.colon);
-        parseTernaryExpr(p);
-    }
-}
-
-fn parseOrExpr(p: *Parser) void {
-    parseAndExpr(p);
-
-    while (p.choiceT(.pipepipe)) |orToken| {
-        p.addSibling(.BinaryOp, orToken.str, @intCast(orToken.offset));
-        parseAndExpr(p);
-    }
-}
-
-fn parseAndExpr(p: *Parser) void {
-    parseEqualityExpr(p);
-
-    if (p.consumeToken(.ampersandampersand)) |op_token| {
-        p.addSibling(.BinaryOp, op_token.str, @intCast(op_token.offset));
-        parseEqualityExpr(p);
-    }
-}
-
-fn parseEqualityExpr(p: *Parser) void {
-    pelationalExpr(p);
-
-    const token = p.peek();
-    if (token.type == .equalequal or token.type == .notequal) {
-        p.addSibling(.BinaryOp, token.str, @intCast(token.offset));
-        p.advance();
-        pelationalExpr(p);
-    }
-}
-
-fn pelationalExpr(p: *Parser) void {
-    parseAdditiveExpr(p);
-
-    while (true) {
-        const tok_type = p.peek().type;
-        if (tok_type != .lessthan and tok_type != .greaterthan and
-            tok_type != .lessthanorequal and tok_type != .greaterthanorequal and
-            tok_type != .instanceof_keyword) break;
-
-        const op_tok = p.peek();
-        p.advance();
-        if (op_tok.type == .instanceof_keyword) {
-            const instanceof_node = p.openParent(.InstanceofExpression, op_tok.str, @intCast(op_tok.offset));
-            parseType(p);
-            p.closeParent(instanceof_node, p.last());
-        } else {
-            p.addSibling(.BinaryOp, op_tok.str, @intCast(op_tok.offset));
-            parseAdditiveExpr(p);
-        }
-    }
-}
-
-fn parseAdditiveExpr(p: *Parser) void {
-    parseMultiplicativeExpr(p);
-
-    while (true) {
-        const tok_type = p.peek().type;
-        if (tok_type != .plus and tok_type != .minus) break;
-
-        const op_tok = p.peek();
-        p.advance();
-        p.addSibling(.BinaryOp, op_tok.str, @intCast(op_tok.offset));
-        parseMultiplicativeExpr(p);
-    }
-}
-
-fn parseMultiplicativeExpr(p: *Parser) void {
-    parseUnaryExpr(p);
-
-    while (true) {
-        const tok_type = p.peek().type;
-        if (tok_type != .star and tok_type != .slash and tok_type != .percent) break;
-
-        const op_tok = p.peek();
-        p.advance();
-        p.addSibling(.BinaryOp, op_tok.str, @intCast(op_tok.offset));
-        parseUnaryExpr(p);
-    }
-}
-
-fn parseUnaryExpr(p: *Parser) void {
-    const tok_type = p.peek().type;
-    if (tok_type == .bang or tok_type == .minus or tok_type == .plus or
-        tok_type == .plusplus or tok_type == .minusminus)
-    {
-        const op_tok = p.peek();
-        p.advance();
-        p.addSibling(.UnaryOp, op_tok.str, @intCast(op_tok.offset));
-        parseUnaryExpr(p);
-        return;
-    }
-
-    if (p.matchToken(.lparen)) {
-        p.advance();
-
-        // Cast expression: (Type) expr
-        if (p.peek().isTypeOrIdentifier() and p.peekRight(1).type == .rparen) {
-            const cast_type_token = p.peek();
-            const cast_node = p.openParent(.CastExpression, cast_type_token.str, @intCast(cast_type_token.offset));
-            p.advance();
-            p.advance();
-            parseUnaryExpr(p);
-            p.closeParent(cast_node, p.last());
-            return;
-        }
-    }
-
-    parsePostfixExpr(p);
-}
-
-fn parsePostfixExpr(p: *Parser) void {
-    parsePrimaryExpr(p);
-
-    while (true) {
-        if (p.matchToken(.dot)) {
-            p.advance();
-            if (p.consumeToken(.identifier)) |ident| {
-                if (p.matchToken(.lparen)) {
-                    const method_node = p.openParent(.MethodCall, ident.str, @intCast(ident.offset));
-                    parseArgumentList(p);
-                    p.closeParent(method_node, p.last());
-                } else {
-                    p.addSibling(.FieldAccess, ident.str, @intCast(ident.offset));
-                }
-            }
-        } else if (p.matchToken(.lbracket)) {
-            const bracket_tok = p.consumeToken(.lbracket).?;
-            const access_node = p.openParent(.ArrayAccess, bracket_tok.str, @intCast(bracket_tok.offset));
-            parseExpression(p);
-            p.expectToken(.rbracket);
-            p.closeParent(access_node, p.last());
-        } else if (p.matchToken(.lparen)) {
-            // Method call on previous expression
-            p.advance();
-            parseArgumentList(p);
-        } else if (p.matchToken(.plusplus) or p.matchToken(.minusminus)) {
-            // Postfix ++ or --
-            const op_tok = p.peek();
-            p.advance();
-            p.addSibling(.UnaryOp, op_tok.str, @intCast(op_tok.offset));
-        } else {
-            break;
-        }
-    }
-}
-
-fn parsePrimaryExpr(p: *Parser) void {
-    const tok = p.peek();
-    if (tok.type == .eof) return;
-
-    switch (tok.type) {
-        .number, .number_long, .number_double, .number_float => {
-            p.advance();
-            p.addSibling(.Literal, tok.str, @intCast(tok.offset));
-        },
-        .doublequote => {
-            p.advance();
-            if (p.matchToken(.string_literal)) {
-                const str_tok = p.peek();
-                p.addSibling(.Literal, str_tok.str, @intCast(str_tok.offset));
-                p.advance();
-            }
-        },
-        .singlequote => {
-            p.advance();
-            if (p.matchToken(.char_literal)) {
-                const char_tok = p.peek();
-                p.addSibling(.Literal, char_tok.str, @intCast(char_tok.offset));
-                p.advance();
-            }
-        },
-        .string_literal => {
-            p.addSibling(.Literal, tok.str, @intCast(tok.offset));
-            p.advance();
-        },
-        .char_literal => {
-            p.addSibling(.Literal, tok.str, @intCast(tok.offset));
-            p.advance();
-        },
-        .null_literal => {
-            p.addSibling(.Literal, tok.str, @intCast(tok.offset));
-            p.advance();
-        },
-        .this_keyword => {
-            p.advance();
-            p.addSibling(.ThisExpression, tok.str, @intCast(tok.offset));
-        },
-        .super_keyword => {
-            p.advance();
-            p.addSibling(.SuperExpression, tok.str, @intCast(tok.offset));
-        },
-        .new_keyword => {
-            p.advance();
-            const new_node = p.openParent(.NewExpression, tok.str, @intCast(tok.offset));
-
-            // Parse type without consuming array dimensions
-            const type_node_before = p.ast.last();
-            parseTypeWithoutArrayDimensions(p);
-            const type_node_after = p.ast.last();
-
-            if (p.matchToken(.lparen)) {
-                // Constructor call: new Type(args)
-                parseArgumentList(p);
-            } else if (p.matchToken(.lbracket)) {
-                // Array creation: new Type[size]
-                // Handle array dimensions and convert type to ArrayType
-                while (p.matchToken(.lbracket)) {
-                    p.advance();
-                    // Check if this is just empty brackets (no size) or has a size expression
-                    if (!p.matchToken(.rbracket)) {
-                        parseExpression(p);
-                    }
-                    p.expectToken(.rbracket);
-                }
-                // Convert the Type node to ArrayType (it was just added by parseTypeWithoutArrayDimensions)
-                if (@intFromEnum(type_node_before) < @intFromEnum(type_node_after)) {
-                    const type_node_idx = @intFromEnum(type_node_after);
-                    const type_tag = p.ast.nodes.items(.tag)[type_node_idx];
-                    if (type_tag == .Type or type_tag == .GenericType) {
-                        p.ast.nodes.items(.tag)[type_node_idx] = .ArrayType;
-                    }
-                }
-            }
-
-            // Check for array initializer or anonymous class body
-            if (p.matchToken(.lcurly)) {
-                if (p.peekLeft(1).type == .rbracket) {
-                    // Parse array initializer: new Type[] { expr, expr, ... }
-                    const init_node = p.openParent(.ArrayInitializer, StringHandle.empty, @intCast(p.peek().offset));
-                    p.expectToken(.lcurly);
-                    parseArrayInitializer(p);
-                    p.expectToken(.rcurly);
-                    p.closeParent(init_node, p.last());
-                } else {
-                    // Parse anonymous class body
-                    const anon_node = p.openParent(.AnonymousClass, StringHandle.empty, @intCast(p.peek().offset));
-                    p.expectToken(.lcurly);
-                    parseClassMembers(p);
-                    p.expectToken(.rcurly);
-                    p.closeParent(anon_node, p.last());
-                }
-            }
-
-            p.closeParent(new_node, p.last());
-        },
-        .lparen => {
-            // Parenthesized expression
-            p.advance();
-            parseExpression(p);
-            p.expectToken(.rparen);
-        },
-        .bool_literal_true, .bool_literal_false => {
-            p.advance();
-            p.addSibling(.Literal, tok.str, @intCast(tok.offset));
-        },
-        .identifier => {
-            p.advance();
-            if (p.matchToken(.lparen)) {
-                // Function call
-                const method_node = p.openParent(.MethodCall, tok.str, @intCast(tok.offset));
-                parseArgumentList(p);
-                p.closeParent(method_node, p.last());
-            } else {
-                p.addSibling(.Identifier, tok.str, @intCast(tok.offset));
-            }
-        },
-        .semicolon => {
-            p.advance();
-            return;
-        },
-        else => {
-            //std.debug,panic("unkown token typ for expression, {s}\n", .{p.peek().type});
-        },
-    }
-}
-
 fn parseArgumentList(p: *Parser) void {
     p.expectToken(.lparen);
 
@@ -1230,13 +1334,12 @@ fn parseTypeWithoutArrayDimensions(p: *Parser) void {
         type_offset = @intCast(first.offset);
 
         // Handle qualified types like java.util.List
-        while (p.matchToken(.dot)) {
+        // Only consume dot if followed by identifier (not for varargs ...)
+        while (p.matchToken(.dot) and p.matchTokenRight(.identifier, 1)) {
             p.advance();
-            if (p.matchToken(.identifier)) {
-                const last = p.consumeToken(.identifier).?;
-                type_str = last.str;
-                type_offset = @intCast(last.offset);
-            }
+            const last = p.consumeToken(.identifier).?;
+            type_str = last.str;
+            type_offset = @intCast(last.offset);
         }
     } else if (p.matchToken(.void_keyword)) {
         const tok = p.consumeToken(.void_keyword).?;
@@ -1266,8 +1369,22 @@ fn parseTypeWithoutArrayDimensions(p: *Parser) void {
                 last_type_str = tok.str;
                 last_type_offset = @intCast(tok.offset);
                 p.advance();
+            } else if (isTypeKeywordToken(tok_type)) {
+                // Primitive type in generic (e.g., byte in List<byte[]>)
+                last_type_str = tok.str;
+                last_type_offset = @intCast(tok.offset);
+                p.advance();
             } else if (tok_type == .dot) {
                 // Skip dots in qualified names within generics
+                p.advance();
+            } else if (tok_type == .lbracket or tok_type == .rbracket) {
+                // Array brackets in generic type parameter (e.g., byte[])
+                p.advance();
+            } else if (tok_type == .question) {
+                // Wildcard: ? or ? extends T or ? super T
+                p.advance();
+            } else if (tok_type == .extends_keyword or tok_type == .super_keyword) {
+                // Bounded wildcard
                 p.advance();
             } else if (tok_type == .comma) {
                 // Comma signals end of this type parameter
@@ -1290,6 +1407,43 @@ fn parseTypeWithoutArrayDimensions(p: *Parser) void {
                     break;
                 }
                 p.advance();
+            } else if (tok_type == .rshift) {
+                // >> in generics context means two closing >
+                // But only if depth >= 2, otherwise it's a shift operator
+                if (depth >= 2) {
+                    depth -= 2;
+                    if (depth == 0) {
+                        if (last_type_str) |str| {
+                            p.addSibling(.Type, str, last_type_offset);
+                        }
+                        p.advance();
+                        break;
+                    }
+                    p.advance();
+                } else {
+                    // This is a shift operator, not generic closing
+                    break;
+                }
+            } else if (tok_type == .urshift) {
+                // >>> in generics context means three closing >
+                // But only if depth >= 3, otherwise it's a shift operator
+                if (depth >= 3) {
+                    depth -= 3;
+                    if (depth == 0) {
+                        if (last_type_str) |str| {
+                            p.addSibling(.Type, str, last_type_offset);
+                        }
+                        p.advance();
+                        break;
+                    }
+                    p.advance();
+                } else {
+                    // This is a shift operator, not generic closing
+                    break;
+                }
+            } else if (tok_type == .at) {
+                // Type annotation in generic: List<@Anno T> or List<@Anno ? extends T>
+                parseAnnotation(p);
             } else {
                 p.advance();
             }
@@ -1318,12 +1472,24 @@ fn parseType(p: *Parser) void {
         type_offset = @intCast(first.offset);
 
         // Handle qualified types like java.util.List
+        // Also handle type annotations in qualified names: Outer.@Anno Inner
         while (p.matchToken(.dot)) {
-            p.advance();
-            if (p.matchToken(.identifier)) {
-                const last = p.consumeToken(.identifier).?;
+            // Check if next token is identifier or annotation (for type annotations)
+            const next = p.peekRight(1).type;
+            if (next != .identifier and next != .at) break;
+
+            p.advance(); // consume dot
+
+            // Skip type annotations between dot and identifier
+            while (p.matchToken(.at)) {
+                parseAnnotation(p);
+            }
+
+            if (p.consumeToken(.identifier)) |last| {
                 type_str = last.str;
                 type_offset = @intCast(last.offset);
+            } else {
+                break;
             }
         }
     } else {
@@ -1350,8 +1516,23 @@ fn parseType(p: *Parser) void {
                 last_type_str = tok.str;
                 last_type_offset = @intCast(tok.offset);
                 p.advance();
+            } else if (isTypeKeywordToken(tok_type)) {
+                // Primitive type in generic (e.g., byte in List<byte[]>)
+                last_type_str = tok.str;
+                last_type_offset = @intCast(tok.offset);
+                p.advance();
             } else if (tok_type == .dot) {
                 // Skip dots in qualified names within generics
+                p.advance();
+            } else if (tok_type == .lbracket or tok_type == .rbracket) {
+                // Array brackets in generic type parameter (e.g., byte[])
+                p.advance();
+            } else if (tok_type == .question) {
+                // Wildcard: ? or ? extends T or ? super T
+                p.addSibling(.Type, tok.str, @intCast(tok.offset));
+                p.advance();
+            } else if (tok_type == .extends_keyword or tok_type == .super_keyword) {
+                // Bounded wildcard
                 p.advance();
             } else if (tok_type == .comma) {
                 // Comma signals end of this type parameter
@@ -1374,28 +1555,87 @@ fn parseType(p: *Parser) void {
                     break;
                 }
                 p.advance();
+            } else if (tok_type == .rshift) {
+                // >> in generics context means two closing >
+                // But only if depth >= 2, otherwise it's a shift operator
+                if (depth >= 2) {
+                    depth -= 2;
+                    if (depth == 0) {
+                        if (last_type_str) |str| {
+                            p.addSibling(.Type, str, last_type_offset);
+                        }
+                        p.advance();
+                        break;
+                    }
+                    p.advance();
+                } else {
+                    // This is a shift operator, not generic closing
+                    break;
+                }
+            } else if (tok_type == .urshift) {
+                // >>> in generics context means three closing >
+                // But only if depth >= 3, otherwise it's a shift operator
+                if (depth >= 3) {
+                    depth -= 3;
+                    if (depth == 0) {
+                        if (last_type_str) |str| {
+                            p.addSibling(.Type, str, last_type_offset);
+                        }
+                        p.advance();
+                        break;
+                    }
+                    p.advance();
+                } else {
+                    // This is a shift operator, not generic closing
+                    break;
+                }
+            } else if (tok_type == .at) {
+                // Type annotation in generic: List<@Anno T> or List<@Anno ? extends T>
+                parseAnnotation(p);
             } else {
                 p.advance();
             }
         }
 
         p.closeParent(generic_node, p.last());
+
+        // Handle qualified type after generic: Outer<T>.Inner or Outer<T>.@Anno Inner
+        while (p.matchToken(.dot)) {
+            const next = p.peekRight(1).type;
+            if (next != .identifier and next != .at) break;
+
+            p.advance(); // consume dot
+
+            // Skip type annotations between dot and identifier
+            while (p.matchToken(.at)) {
+                parseAnnotation(p);
+            }
+
+            if (p.consumeToken(.identifier)) |_| {
+                // consumed identifier
+            } else {
+                break;
+            }
+        }
     } else if (type_str) |str| {
         p.addSibling(.Type, str, type_offset);
     }
 
     // Handle array brackets - change Type to ArrayType if present
-    if (p.peek().type == .lbracket) {
-        while (p.peek().type == .lbracket) {
-            p.advance();
+    // Also skip type annotations before array brackets: byte @Anno []
+    while (p.peek().type == .lbracket or p.peek().type == .at) {
+        if (p.peek().type == .at) {
+            parseAnnotation(p);
+        } else {
+            p.advance(); // consume [
             p.expectToken(.rbracket);
-        }
-        // Change the last node tag from Type to ArrayType
-        if (p.ast.nodes.len > 0) {
-            const last_node_idx = @intFromEnum(p.ast.last());
-            const last_tag = p.ast.nodes.items(.tag)[last_node_idx];
-            if (last_tag == .Type) {
-                p.ast.nodes.items(.tag)[last_node_idx] = .ArrayType;
+            // Change the last node tag from Type/GenericType to ArrayType
+            if (p.ast.nodes.len > 0) {
+                const last_node_idx = @intFromEnum(p.ast.last());
+                const last_tag = p.ast.nodes.items(.tag)[last_node_idx];
+                if (last_tag == .Type or last_tag == .GenericType) {
+                    p.ast.nodes.items(.tag)[last_node_idx] = .ArrayType;
+                }
             }
         }
     }
@@ -1408,18 +1648,96 @@ fn parseInterfaceDeclaration(p: *Parser, mods: Modifiers) void {
     const tag = mods.getInterfaceTag();
     const iface_node = p.openParent(tag, name_tok.str, @intCast(name_tok.offset));
 
+    // Skip generic type parameters: interface Foo<T>
+    if (p.matchToken(.lessthan)) {
+        skipTypeParameters(p);
+    }
+
     // Optional: extends clause (interfaces can extend multiple interfaces)
     if (p.consumeToken(.extends_keyword)) |extends_tok| {
         const extends_node = p.openParent(.Extends, extends_tok.str, @intCast(extends_tok.offset));
-        parseQualifiedName(p);
+        parseQualifiedNameWithGenerics(p);
         while (p.consumeToken(.comma) != null) {
-            parseQualifiedName(p);
+            parseQualifiedNameWithGenerics(p);
         }
         p.closeParent(extends_node, p.last());
     }
 
+    // Optional: permits clause (sealed interfaces, Java 17+)
+    if (isPermitsKeyword(p)) {
+        const permits_tok = p.peek();
+        p.advance();
+        const permits_node = p.openParent(.Permits, permits_tok.str, @intCast(permits_tok.offset));
+        parseQualifiedNameWithGenerics(p);
+        while (p.consumeToken(.comma) != null) {
+            parseQualifiedNameWithGenerics(p);
+        }
+        p.closeParent(permits_node, p.last());
+    }
+
     parseClassBody(p);
     p.closeParent(iface_node, p.last());
+}
+
+fn parseAnnotationDeclaration(p: *Parser, mods: Modifiers) void {
+    p.expectToken(.at_interface_keyword);
+
+    const name_tok = p.consumeToken(.identifier) orelse return;
+    const tag = mods.getAnnotationTag();
+    const annot_node = p.openParent(tag, name_tok.str, @intCast(name_tok.offset));
+
+    p.expectToken(.lcurly);
+
+    // Parse annotation elements
+    while (!p.matchToken(.rcurly) and p.peek().type != .eof) {
+        // Skip annotations on elements
+        while (p.matchToken(.at)) {
+            parseAnnotation(p);
+        }
+
+        // Collect modifiers (public, abstract, etc.)
+        _ = collectModifiers(p);
+
+        // Check for nested types
+        if (p.matchToken(.class_keyword) or p.matchToken(.interface_keyword) or
+            p.matchToken(.enum_keyword) or p.matchToken(.at_interface_keyword))
+        {
+            parseClassMember(p);
+            continue;
+        }
+
+        // Parse type
+        if (!p.peek().isTypeOrIdentifier()) break;
+        parseType(p);
+
+        // Parse element name
+        const elem_name = p.consumeToken(.identifier) orelse break;
+
+        // Check for () which indicates an annotation element
+        if (p.matchToken(.lparen)) {
+            const elem_node = p.openParent(.AnnotationElement, elem_name.str, @intCast(elem_name.offset));
+            p.advance(); // consume (
+            p.expectToken(.rparen);
+
+            // Optional default value
+            if (p.consumeToken(.default_keyword) != null) {
+                parseAnnotationValue(p);
+            }
+
+            p.expectToken(.semicolon);
+            p.closeParent(elem_node, p.last());
+        } else {
+            // It's a constant field
+            p.addSibling(.LocalVariableDeclaration, elem_name.str, @intCast(elem_name.offset));
+            if (p.matchToken(.equal)) {
+                parseExpression(p);
+            }
+            p.expectToken(.semicolon);
+        }
+    }
+
+    p.expectToken(.rcurly);
+    p.closeParent(annot_node, p.last());
 }
 
 fn parseEnumDeclaration(p: *Parser, mods: Modifiers) void {
@@ -1432,19 +1750,44 @@ fn parseEnumDeclaration(p: *Parser, mods: Modifiers) void {
     // Optional: implements clause
     if (p.consumeToken(.implements_keyword)) |implements_tok| {
         const implements_node = p.openParent(.Implements, implements_tok.str, @intCast(implements_tok.offset));
-        parseQualifiedName(p);
+        parseQualifiedNameWithGenerics(p);
         while (p.consumeToken(.comma) != null) {
-            parseQualifiedName(p);
+            parseQualifiedNameWithGenerics(p);
         }
         p.closeParent(implements_node, p.last());
     }
 
     p.expectToken(.lcurly);
 
-    // Parse enum constants (comma-separated identifiers before any semicolon or method)
-    while (p.matchToken(.identifier)) {
+    // Parse enum constants (comma-separated, may have annotations, arguments, and bodies)
+    while (p.matchToken(.identifier) or p.matchToken(.at)) {
+        // Parse annotations on enum constant
+        while (p.matchToken(.at)) {
+            parseAnnotation(p);
+        }
+
+        if (!p.matchToken(.identifier)) break;
+
         const const_tok = p.consumeToken(.identifier).?;
-        p.addSibling(.EnumConstant, const_tok.str, @intCast(const_tok.offset));
+        const enum_const_node = p.openParent(.EnumConstant, const_tok.str, @intCast(const_tok.offset));
+
+        // Optional constructor arguments: RED(255, 0, 0)
+        if (p.matchToken(.lparen)) {
+            parseArgumentList(p);
+        }
+
+        // Optional anonymous class body: RED { @Override void method() {} }
+        if (p.matchToken(.lcurly)) {
+            const anon_node = p.openParent(.AnonymousClass, StringHandle.empty, @intCast(p.peek().offset));
+            p.advance(); // consume {
+            while (!p.matchToken(.rcurly) and p.peek().type != .eof) {
+                parseClassMember(p);
+            }
+            p.expectToken(.rcurly);
+            p.closeParent(anon_node, p.last());
+        }
+
+        p.closeParent(enum_const_node, p.last());
 
         if (p.consumeToken(.comma) == null) break;
     }
@@ -1460,6 +1803,67 @@ fn parseEnumDeclaration(p: *Parser, mods: Modifiers) void {
     p.closeParent(enum_node, p.last());
 }
 
+fn parseRecordDeclaration(p: *Parser, mods: Modifiers) void {
+    // Consume contextual keyword "record"
+    _ = p.consumeToken(.identifier);
+
+    const name_tok = p.consumeToken(.identifier) orelse return;
+    const tag = mods.getRecordTag();
+    const record_node = p.openParent(tag, name_tok.str, @intCast(name_tok.offset));
+
+    // Optional: generic type parameters
+    if (p.matchToken(.lessthan)) {
+        skipTypeParameters(p);
+    }
+
+    // Record components: (Type1 name1, Type2 name2)
+    p.expectToken(.lparen);
+    while (!p.matchToken(.rparen) and p.peek().type != .eof) {
+        // Skip annotations on parameters
+        while (p.matchToken(.at)) {
+            parseAnnotation(p);
+        }
+
+        const component_tok = p.peek();
+        const component_node = p.openParent(.RecordComponent, .empty, @intCast(component_tok.offset));
+
+        parseType(p);
+
+        // Handle varargs: Type... name
+        if (p.matchToken(.dot) and p.matchTokenRight(.dot, 1) and p.matchTokenRight(.dot, 2)) {
+            p.advance(); // skip first dot
+            p.advance(); // skip second dot
+            p.advance(); // skip third dot
+        }
+
+        // var is valid as a parameter name
+        if (p.peek().type == .identifier or p.peek().type == .var_keyword) {
+            const id_tok = p.peek();
+            p.advance();
+            p.addSibling(.Identifier, id_tok.str, @intCast(id_tok.offset));
+        }
+
+        p.closeParent(component_node, p.last());
+
+        if (p.consumeToken(.comma) == null) break;
+    }
+    p.expectToken(.rparen);
+
+    // Optional: implements clause
+    if (p.consumeToken(.implements_keyword)) |implements_tok| {
+        const implements_node = p.openParent(.Implements, implements_tok.str, @intCast(implements_tok.offset));
+        parseQualifiedNameWithGenerics(p);
+        while (p.consumeToken(.comma) != null) {
+            parseQualifiedNameWithGenerics(p);
+        }
+        p.closeParent(implements_node, p.last());
+    }
+
+    // Record body
+    parseClassBody(p);
+    p.closeParent(record_node, p.last());
+}
+
 const Modifiers = packed struct {
     is_public: bool = false,
     is_private: bool = false,
@@ -1472,6 +1876,9 @@ const Modifiers = packed struct {
     is_transient: bool = false,
     is_strictfp: bool = false,
     is_native: bool = false,
+    is_default: bool = false,
+    is_sealed: bool = false,
+    is_non_sealed: bool = false,
 
     fn getClassTag(p: Modifiers) Ast.Tag {
         if (p.is_public) {
@@ -1509,8 +1916,35 @@ const Modifiers = packed struct {
         }
     }
 
-    fn getMethodTag(p: Modifiers) Ast.Tag {
+    fn getAnnotationTag(p: Modifiers) Ast.Tag {
         if (p.is_public) {
+            return .PublicAnnotationDecl;
+        } else if (p.is_private) {
+            return .PrivateAnnotationDecl;
+        } else if (p.is_protected) {
+            return .ProtectedAnnotationDecl;
+        } else {
+            return .DefaultAnnotationDecl;
+        }
+    }
+
+    fn getRecordTag(p: Modifiers) Ast.Tag {
+        if (p.is_public) {
+            return .PublicRecordDecl;
+        } else if (p.is_private) {
+            return .PrivateRecordDecl;
+        } else if (p.is_protected) {
+            return .ProtectedRecordDecl;
+        } else {
+            return .DefaultRecordDecl;
+        }
+    }
+
+    fn getMethodTag(p: Modifiers) Ast.Tag {
+        if (p.is_default) {
+            // Java interface default method
+            return if (p.is_public) .PublicInterfaceDefaultMethodDecl else .InterfaceDefaultMethodDecl;
+        } else if (p.is_public) {
             return if (p.is_static) .PublicStaticMethodDecl else if (p.is_abstract) .PublicAbstractMethodDecl else .PublicMethodDecl;
         } else if (p.is_private) {
             return if (p.is_static) .PrivateStaticMethodDecl else if (p.is_abstract) .PrivateAbstractMethodDecl else .PrivateMethodDecl;
@@ -1545,16 +1979,100 @@ fn collectModifiers(p: *Parser) Modifiers {
             .static_keyword => mods.is_static = true,
             .final_keyword => mods.is_final = true,
             .abstract_keyword => mods.is_abstract = true,
-            .synchronized_keyword => mods.is_synchronized = true,
+            .synchronized_keyword => {
+                // Don't consume synchronized if followed by ( - that's a synchronized statement
+                if (p.peekRight(1).type == .lparen) break;
+                mods.is_synchronized = true;
+            },
             .volatile_keyword => mods.is_volatile = true,
             .transient_keyword => mods.is_transient = true,
             .strictfp_keyword => mods.is_strictfp = true,
             .native_keyword => mods.is_native = true,
+            .default_keyword => {
+                // Don't consume default if followed by : - that's a switch default case
+                if (p.peekRight(1).type == .colon) break;
+                mods.is_default = true;
+            },
+            .sealed_keyword => {
+                // Don't consume sealed if followed by ( - that's a method named "sealed"
+                if (p.peekRight(1).type == .lparen) break;
+                mods.is_sealed = true;
+            },
             else => break,
         }
         p.advance();
     }
     return mods;
+}
+
+/// Skip over generic type parameters like <T extends Foo, U super Bar>
+fn skipTypeParameters(p: *Parser) void {
+    if (!p.matchToken(.lessthan)) return;
+    p.advance(); // consume <
+
+    var depth: u32 = 1;
+    while (depth > 0 and p.peek().type != .eof) {
+        const tok_type = p.peek().type;
+        if (tok_type == .lessthan) {
+            depth += 1;
+        } else if (tok_type == .greaterthan) {
+            depth -= 1;
+        } else if (tok_type == .rshift) {
+            // >> in generics context means two closing >
+            if (depth >= 2) {
+                depth -= 2;
+            } else {
+                break; // Shift operator, not generic closing
+            }
+        } else if (tok_type == .urshift) {
+            // >>> in generics context means three closing >
+            if (depth >= 3) {
+                depth -= 3;
+            } else {
+                break; // Shift operator, not generic closing
+            }
+        }
+        p.advance();
+    }
+}
+
+/// Check if < is starting generic type parameters followed by [] or :: (method reference context)
+/// vs being a comparison operator
+fn looksLikeGenericTypeInMethodRef(p: *Parser) bool {
+    // Look ahead to find matching > and check what follows
+    var offset: usize = 1; // Start after <
+    var depth: u32 = 1;
+
+    while (depth > 0 and offset < 50) {
+        const tok = p.peekRight(offset);
+        if (tok.type == .eof) return false;
+        if (tok.type == .lessthan) depth += 1;
+        if (tok.type == .greaterthan) depth -= 1;
+        if (tok.type == .rshift and depth >= 2) depth -= 2;
+        if (tok.type == .urshift and depth >= 3) depth -= 3;
+        offset += 1;
+    }
+
+    if (depth != 0) return false;
+
+    // After the generic parameters, check what follows
+    // Skip any array brackets []
+    while (offset < 50) {
+        const tok = p.peekRight(offset);
+        if (tok.type == .lbracket) {
+            if (p.peekRight(offset + 1).type == .rbracket) {
+                offset += 2; // Skip []
+            } else {
+                return false; // [ without immediate ] is array access
+            }
+        } else {
+            break;
+        }
+    }
+
+    // Check if we see :: (method reference)
+    const tok = p.peekRight(offset);
+    return tok.type == .doublecolon;
 }
 
 fn isTypeKeyword(p: *Parser) bool {
@@ -1569,6 +2087,7 @@ fn isTypeKeyword(p: *Parser) bool {
         .byte_keyword,
         .char_keyword,
         .short_keyword,
+        .var_keyword,
         => true,
         else => false,
     };
@@ -1589,7 +2108,6 @@ fn parseQualifiedName(p: *Parser) void {
             break;
         }
     }
-    return;
 }
 
 /// Parse qualified name with optional generic type parameters
@@ -1597,14 +2115,12 @@ fn parseQualifiedName(p: *Parser) void {
 fn parseQualifiedNameWithGenerics(p: *Parser) void {
     const first = p.consumeToken(.identifier) orelse return;
     p.addSibling(.Identifier, first.str, @intCast(first.offset));
-    var last_ident = first;
     var last_offset: u32 = @intCast(first.offset);
 
     while (p.matchToken(.dot)) {
         p.advance();
         if (p.consumeToken(.identifier)) |ident| {
             p.addSibling(.Identifier, ident.str, @intCast(ident.offset));
-            last_ident = ident;
             last_offset = @intCast(ident.offset);
         } else if (p.consumeToken(.star)) |star| {
             p.addSibling(.Identifier, star.str, @intCast(star.offset));
@@ -1665,6 +2181,45 @@ fn parseQualifiedNameWithGenerics(p: *Parser) void {
                         break;
                     }
                     p.advance();
+                } else if (tok_type == .rshift) {
+                    // >> in generics context means two closing >
+                    depth -= 2;
+                    if (depth == 0) {
+                        if (last_type_str) |str| {
+                            p.addSibling(.Type, str, last_type_offset);
+                        }
+                        p.advance();
+                        break;
+                    }
+                    p.advance();
+                } else if (tok_type == .urshift) {
+                    // >>> in generics context means three closing >
+                    depth -= 3;
+                    if (depth == 0) {
+                        if (last_type_str) |str| {
+                            p.addSibling(.Type, str, last_type_offset);
+                        }
+                        p.advance();
+                        break;
+                    }
+                    p.advance();
+                } else if (tok_type == .at) {
+                    // Type annotation in generic: List<@Anno T>
+                    parseAnnotation(p);
+                } else if (tok_type == .question) {
+                    // Wildcard: ? or ? extends T or ? super T
+                    p.advance();
+                } else if (tok_type == .extends_keyword or tok_type == .super_keyword) {
+                    // Bounded wildcard
+                    p.advance();
+                } else if (tok_type == .lbracket or tok_type == .rbracket) {
+                    // Array brackets in generic type parameter
+                    p.advance();
+                } else if (isTypeKeywordToken(tok_type)) {
+                    // Primitive type in generic
+                    last_type_str = tok.str;
+                    last_type_offset = @intCast(tok.offset);
+                    p.advance();
                 } else {
                     p.advance();
                 }
@@ -1673,4 +2228,721 @@ fn parseQualifiedNameWithGenerics(p: *Parser) void {
             p.closeParent(generic_parent, p.last());
         }
     }
+}
+
+// ============================================================
+// Expression Parsing
+// ============================================================
+
+/// Main expression parser entry point
+pub fn parseExpression(p: *Parser) void {
+    // Parse primary with optional prefix operators
+    parseUnaryExpr(p);
+
+    // Parse postfix ops and selectors (method calls, field access, array access, ++/--)
+    parsePostfixExpr(p);
+
+    // Parse binary operators in a loop (flat AST - operators are siblings)
+    while (isBinaryOperator(p.peek().type)) {
+        const op_tok = p.peek();
+        p.addSibling(.BinaryOp, op_tok.str, @intCast(op_tok.offset));
+        p.advance();
+
+        // Parse the right operand
+        parseUnaryExpr(p);
+        parsePostfixExpr(p);
+    }
+
+    // Handle assignment operators
+    if (p.peek().isAssignment()) {
+        const assign_tok = p.peek();
+        p.addSibling(.Assignment, assign_tok.str, @intCast(assign_tok.offset));
+        p.advance();
+
+        // Check if RHS is an array initializer
+        if (p.choiceT(.lcurly)) |initializer_token| {
+            const init_node = p.openParent(.ArrayInitializer, StringHandle.empty, @intCast(initializer_token.offset));
+            parseArrayInitializer(p);
+            p.expectToken(.rcurly);
+            p.closeParent(init_node, p.last());
+        } else {
+            parseExpression(p);
+        }
+    }
+
+    // Handle ternary: condition ? trueExpr : falseExpr
+    if (p.matchToken(.question)) {
+        p.addSibling(.TernaryOp, p.peek().str, @intCast(p.peek().offset));
+        p.advance();
+        parseExpression(p); // true branch
+        p.expectToken(.colon);
+        parseExpression(p); // false branch
+    }
+
+    // Handle instanceof (including pattern matching: x instanceof String s)
+    if (p.matchToken(.instanceof_keyword)) {
+        const instanceof_tok = p.peek();
+        const instanceof_node = p.openParent(.InstanceofExpression, instanceof_tok.str, @intCast(instanceof_tok.offset));
+        p.advance();
+        parseType(p);
+        // Java 16+ pattern matching: optional binding variable after type
+        _ = p.consumeToken(.identifier);
+        p.closeParent(instanceof_node, p.last());
+    }
+}
+
+/// Parse unary expressions (prefix operators)
+fn parseUnaryExpr(p: *Parser) void {
+    const tok = p.peek();
+
+    switch (tok.type) {
+        // Prefix operators: ++, --, !, ~, +, -
+        .plusplus, .minusminus, .bang, .tilde => {
+            p.addSibling(.UnaryOp, tok.str, @intCast(tok.offset));
+            p.advance();
+            parseUnaryExpr(p);
+        },
+        .plus, .minus => {
+            // Check if this could be a unary + or - (before a number or identifier)
+            p.addSibling(.UnaryOp, tok.str, @intCast(tok.offset));
+            p.advance();
+            parseUnaryExpr(p);
+        },
+        .lparen => {
+            // Could be lambda, cast (Type)expr, or parenthesized expression
+            // Check in order: lambda, cast, parenthesized
+            if (looksLikeLambda(p)) {
+                parseLambdaExpression(p);
+            } else if (looksLikeCast(p)) {
+                // Cast expression - get the type name for the CastExpression node
+                p.advance(); // consume (
+                // Get the type name for the cast expression text
+                const type_tok = p.peek();
+                var type_name = type_tok.str;
+                // For primitive types, the type keyword itself is the name
+                // For reference types, we need to find the final identifier
+                var offset: usize = 0;
+                while (offset < 20) {
+                    const next = p.peekRight(offset);
+                    if (next.type == .identifier) {
+                        type_name = next.str;
+                        offset += 1;
+                    } else if (next.type == .dot) {
+                        offset += 1;
+                    } else {
+                        break;
+                    }
+                }
+                const cast_node = p.openParent(.CastExpression, type_name, @intCast(tok.offset));
+                // Skip the type (don't add to AST)
+                while (p.peek().type != .rparen and p.peek().type != .eof) {
+                    p.advance();
+                }
+                p.expectToken(.rparen);
+                parseUnaryExpr(p);
+                p.closeParent(cast_node, p.last());
+            } else {
+                // Parenthesized expression
+                p.advance();
+                parseExpression(p);
+                p.expectToken(.rparen);
+            }
+        },
+        else => parsePrimaryExpr(p),
+    }
+}
+
+/// Check if we're at a lambda expression: (params) -> body or identifier -> body
+fn looksLikeLambda(p: *Parser) bool {
+    if (p.peek().type == .identifier and p.peekRight(1).type == .arrow) {
+        return true;
+    }
+
+    if (p.peek().type != .lparen) return false;
+
+    var offset: usize = 1;
+    var paren_depth: u32 = 1;
+
+    while (offset < 50 and paren_depth > 0) {
+        const tok = p.peekRight(offset);
+        if (tok.type == .eof) return false;
+        if (tok.type == .lparen) paren_depth += 1;
+        if (tok.type == .rparen) paren_depth -= 1;
+        offset += 1;
+    }
+
+    return p.peekRight(offset).type == .arrow;
+}
+
+/// Parse lambda parameter list: () or (x) or (x, y) or (int x, String y)
+fn parseLambdaParameterList(p: *Parser) void {
+    p.expectToken(.lparen);
+
+    while (!p.matchToken(.rparen) and p.peek().type != .eof) {
+        const param_tok = p.peek();
+        const param_node = p.openParent(.Parameter, .empty, @intCast(param_tok.offset));
+
+        // Handle optional 'final' modifier on lambda parameter
+        _ = p.consumeToken(.final_keyword);
+
+        // Check if this is a typed parameter (type identifier) or untyped (just identifier)
+        // Typed: int x, String y, List<T> z, Object[] arr, Foo.Bar x
+        // Untyped: x, y
+        const next_type = p.peekRight(1).type;
+        if (p.matchToken(.identifier) and (next_type == .identifier or next_type == .lessthan or next_type == .lbracket or next_type == .dot)) {
+            // This is typed: first identifier is type (possibly generic or array), then name
+            // e.g. String x, List<T> y, Object[] arr
+            parseType(p);
+            if (p.consumeToken(.identifier)) |name_tok| {
+                p.addSibling(.Identifier, name_tok.str, @intCast(name_tok.offset));
+            }
+        } else if (isTypeKeyword(p)) {
+            // Primitive type followed by identifier
+            parseType(p);
+            if (p.consumeToken(.identifier)) |name_tok| {
+                p.addSibling(.Identifier, name_tok.str, @intCast(name_tok.offset));
+            }
+        } else if (p.consumeToken(.identifier)) |name_tok| {
+            // Just an identifier (untyped parameter)
+            p.addSibling(.Identifier, name_tok.str, @intCast(name_tok.offset));
+        }
+
+        p.closeParent(param_node, p.last());
+
+        if (p.consumeToken(.comma) == null) break;
+    }
+
+    p.expectToken(.rparen);
+}
+
+/// Parse lambda expression: x -> expr, (x) -> expr, (x, y) -> expr, () -> expr
+fn parseLambdaExpression(p: *Parser) void {
+    const start_tok = p.peek();
+    const lambda_node = p.openParent(.LambdaExpression, .empty, @intCast(start_tok.offset));
+
+    // Parse parameters: simple identifier or parenthesized list
+    if (p.matchToken(.identifier) and p.peekRight(1).type == .arrow) {
+        // Simple: x -> expr
+        const param_tok = p.consumeToken(.identifier).?;
+        const param_node = p.openParent(.Parameter, .empty, @intCast(param_tok.offset));
+        p.addSibling(.Identifier, param_tok.str, @intCast(param_tok.offset));
+        p.closeParent(param_node, p.last());
+    } else if (p.matchToken(.lparen)) {
+        parseLambdaParameterList(p);
+    }
+
+    p.expectToken(.arrow);
+
+    // Parse body: block or expression
+    if (p.matchToken(.lcurly)) {
+        parseBlock(p);
+    } else {
+        parseExpression(p);
+    }
+
+    p.closeParent(lambda_node, p.last());
+}
+
+/// Check if ( starts a cast expression or a parenthesized expression
+fn looksLikeCast(p: *Parser) bool {
+    // Look for pattern: (Type) followed by expression start
+    // A cast looks like: (int), (String), (List<String>), etc.
+    var offset: usize = 1; // Skip (
+
+    const first_tok = p.peekRight(offset);
+
+    // Must start with a type keyword or identifier
+    if (!first_tok.isTypeOrIdentifier()) {
+        // Check for primitive type keywords
+        const first_type = first_tok.type;
+        switch (first_type) {
+            .int_keyword, .long_keyword, .float_keyword, .double_keyword, .boolean_keyword, .byte_keyword, .char_keyword, .short_keyword => {},
+            else => return false,
+        }
+    }
+    offset += 1;
+
+    // Skip qualified names and generics
+    while (offset < 20) {
+        const tok = p.peekRight(offset);
+        if (tok.type == .dot) {
+            offset += 1;
+            if (p.peekRight(offset).type == .identifier) {
+                offset += 1;
+            } else {
+                return false;
+            }
+        } else if (tok.type == .lessthan) {
+            // Skip generic parameters
+            var depth: u32 = 1;
+            offset += 1;
+            while (depth > 0 and offset < 30) {
+                const inner = p.peekRight(offset);
+                if (inner.type == .lessthan) depth += 1;
+                if (inner.type == .greaterthan) depth -= 1;
+                if (inner.type == .rshift) {
+                    if (depth >= 2) {
+                        depth -= 2;
+                    } else {
+                        break; // Shift operator, not generic closing
+                    }
+                }
+                if (inner.type == .urshift) {
+                    if (depth >= 3) {
+                        depth -= 3;
+                    } else {
+                        break; // Shift operator, not generic closing
+                    }
+                }
+                if (inner.type == .eof) return false;
+                offset += 1;
+            }
+        } else if (tok.type == .lbracket) {
+            // Array type
+            offset += 1;
+            if (p.peekRight(offset).type == .rbracket) {
+                offset += 1;
+            } else {
+                return false;
+            }
+        } else {
+            break;
+        }
+    }
+
+    // Must end with )
+    const close_tok = p.peekRight(offset);
+    if (close_tok.type != .rparen) return false;
+
+    // After ) must be an expression start (identifier, literal, (, new, this, etc.)
+    const after_tok = p.peekRight(offset + 1);
+    return switch (after_tok.type) {
+        .identifier, .number, .number_long, .number_double, .number_float, .string_literal, .char_literal, .bool_literal_true, .bool_literal_false, .null_literal, .this_keyword, .super_keyword, .new_keyword, .lparen, .bang, .tilde, .plusplus, .minusminus, .plus, .minus => true,
+        else => false,
+    };
+}
+
+/// Parse primary expressions (literals, identifiers, this, super, new, parenthesized)
+fn parsePrimaryExpr(p: *Parser) void {
+    const tok = p.peek();
+    if (tok.type == .eof) return;
+
+    switch (tok.type) {
+        // Literals
+        .number, .number_long, .number_double, .number_float => {
+            p.addSibling(.Literal, tok.str, @intCast(tok.offset));
+            p.advance();
+        },
+        .string_literal, .char_literal => {
+            p.addSibling(.Literal, tok.str, @intCast(tok.offset));
+            p.advance();
+        },
+        .bool_literal_true, .bool_literal_false, .null_literal => {
+            p.addSibling(.Literal, tok.str, @intCast(tok.offset));
+            p.advance();
+        },
+        // Identifier - could be lambda, variable, or start of method call
+        .identifier => {
+            // Check if this is a simple lambda: identifier ->
+            if (p.peekRight(1).type == .arrow) {
+                parseLambdaExpression(p);
+            } else if (p.peekRight(1).type == .lparen) {
+                // Method call: identifier(
+                const call_node = p.openParent(.MethodCall, tok.str, @intCast(tok.offset));
+                p.advance(); // consume identifier
+                parseArgumentList(p);
+                p.closeParent(call_node, p.last());
+            } else {
+                p.addSibling(.Identifier, tok.str, @intCast(tok.offset));
+                p.advance();
+            }
+        },
+        // this/super
+        .this_keyword => {
+            // Check for this() constructor call
+            if (p.peekRight(1).type == .lparen) {
+                const this_node = p.openParent(.ThisExpression, tok.str, @intCast(tok.offset));
+                p.advance(); // consume 'this'
+                p.advance(); // consume '('
+                // Parse arguments
+                if (!p.matchToken(.rparen)) {
+                    parseExpression(p);
+                    while (p.choice(.comma)) {
+                        parseExpression(p);
+                    }
+                }
+                p.expectToken(.rparen);
+                p.closeParent(this_node, p.last());
+            } else {
+                p.addSibling(.ThisExpression, tok.str, @intCast(tok.offset));
+                p.advance();
+            }
+        },
+        .super_keyword => {
+            // Check for super() constructor call
+            if (p.peekRight(1).type == .lparen) {
+                const super_node = p.openParent(.SuperExpression, tok.str, @intCast(tok.offset));
+                p.advance(); // consume 'super'
+                p.advance(); // consume '('
+                // Parse arguments
+                if (!p.matchToken(.rparen)) {
+                    parseExpression(p);
+                    while (p.choice(.comma)) {
+                        parseExpression(p);
+                    }
+                }
+                p.expectToken(.rparen);
+                p.closeParent(super_node, p.last());
+            } else {
+                p.addSibling(.SuperExpression, tok.str, @intCast(tok.offset));
+                p.advance();
+            }
+        },
+        // new expression
+        .new_keyword => parseNewExpr(p),
+        // switch expression (Java 12+)
+        .switch_keyword => parseSwitchStatement(p),
+        // Parenthesized expression (should be handled in parseUnaryExpr for casts)
+        .lparen => {
+            p.advance();
+            parseExpression(p);
+            p.expectToken(.rparen);
+        },
+        // Primitive type for class literals: int.class, int[].class
+        .int_keyword, .long_keyword, .float_keyword, .double_keyword, .boolean_keyword, .byte_keyword, .char_keyword, .short_keyword, .void_keyword => {
+            p.addSibling(.Type, tok.str, @intCast(tok.offset));
+            p.advance();
+            // Handle array dimensions: int[]
+            while (p.matchToken(.lbracket)) {
+                p.advance();
+                p.expectToken(.rbracket);
+            }
+        },
+        else => {},
+    }
+}
+
+/// Parse postfix expressions (method calls, field access, array access, ++/--)
+fn parsePostfixExpr(p: *Parser) void {
+    while (true) {
+        const tok = p.peek();
+        switch (tok.type) {
+            // Postfix increment/decrement
+            .plusplus, .minusminus => {
+                p.addSibling(.UnaryOp, tok.str, @intCast(tok.offset));
+                p.advance();
+            },
+            // Method call or field access
+            .dot => {
+                p.advance();
+
+                // Handle explicit generic type parameters: .<TypeArgs>method()
+                // e.g., Comparator.<String>comparing(...)
+                if (p.matchToken(.lessthan)) {
+                    skipTypeParameters(p);
+                }
+
+                const id_tok = p.consumeToken(.identifier) orelse {
+                    // Could be .class, .this, .new, or similar keywords
+                    if (p.matchToken(.class_keyword)) {
+                        const class_tok = p.peek();
+                        p.addSibling(.Identifier, class_tok.str, @intCast(class_tok.offset));
+                        p.advance();
+                    } else if (p.matchToken(.this_keyword)) {
+                        // Qualified this: OuterClass.this
+                        const this_tok = p.peek();
+                        p.addSibling(.ThisExpression, this_tok.str, @intCast(this_tok.offset));
+                        p.advance();
+                    } else if (p.matchToken(.new_keyword)) {
+                        // Qualified new: outer.new Inner()
+                        parseNewExpr(p);
+                    }
+                    continue;
+                };
+
+                if (p.matchToken(.lparen)) {
+                    // Method call
+                    const call_node = p.openParent(.MethodCall, id_tok.str, @intCast(id_tok.offset));
+                    parseArgumentList(p);
+                    p.closeParent(call_node, p.last());
+                } else {
+                    // Field access - just add identifier (flat AST)
+                    p.addSibling(.FieldAccess, id_tok.str, @intCast(id_tok.offset));
+                }
+            },
+            // Array access or array type for method references
+            .lbracket => {
+                // Check if this is empty brackets [] for array type (method references like Type[]::new)
+                // vs array access with expression inside [expr]
+                if (p.peekRight(1).type == .rbracket) {
+                    // Empty brackets - this is array type syntax for method references
+                    // Skip all consecutive [] pairs
+                    while (p.matchToken(.lbracket) and p.peekRight(1).type == .rbracket) {
+                        p.advance(); // consume [
+                        p.advance(); // consume ]
+                    }
+                    // Continue to potentially handle :: after the brackets
+                } else {
+                    // Array access with expression inside
+                    const bracket_tok = p.peek();
+                    p.advance();
+                    const array_node = p.openParent(.ArrayAccess, bracket_tok.str, @intCast(bracket_tok.offset));
+                    parseExpression(p);
+                    p.expectToken(.rbracket);
+                    p.closeParent(array_node, p.last());
+                }
+            },
+            // Method reference (::)
+            .doublecolon => {
+                p.advance();
+                const ref_tok = p.peek();
+                if (p.matchToken(.identifier) or p.matchToken(.new_keyword)) {
+                    p.addSibling(.MethodReference, ref_tok.str, @intCast(ref_tok.offset));
+                    p.advance();
+                }
+            },
+            // Generic type parameters for method references (Type<T>::method)
+            .lessthan => {
+                // Check if this looks like generic type parameters followed by :: or []
+                // Look ahead to find matching > and check what follows
+                if (looksLikeGenericTypeInMethodRef(p)) {
+                    // Skip the generic parameters
+                    skipTypeParameters(p);
+                    // Continue loop to handle [] or :: that follows
+                } else {
+                    break; // This is a comparison operator, not generics
+                }
+            },
+            else => break,
+        }
+    }
+}
+
+/// Parse new expressions: new Type(args), new Type[size], new Type[] {...}
+fn parseNewExpr(p: *Parser) void {
+    const new_tok = p.consumeToken(.new_keyword) orelse return;
+    const new_node = p.openParent(.NewExpression, new_tok.str, @intCast(new_tok.offset));
+
+    // Check what follows type: ( for constructor, [ for array
+    const is_array_creation = looksLikeArrayCreation(p);
+
+    if (is_array_creation) {
+        // Array creation: new Type[size] or new Type[] {...}
+        // Parse type and emit as ArrayType
+        parseTypeAsArrayType(p);
+
+        // Now handle the array dimensions (already past the type)
+        if (p.matchToken(.lbracket)) {
+            p.advance(); // consume [
+
+            if (p.matchToken(.rbracket)) {
+                // new Type[] {...} - array with initializer
+                p.advance(); // consume ]
+
+                // Handle multi-dimensional: new Type[][]
+                while (p.matchToken(.lbracket)) {
+                    p.advance();
+                    p.expectToken(.rbracket);
+                }
+
+                // Expect array initializer
+                if (p.matchToken(.lcurly)) {
+                    p.advance();
+                    const init_node = p.openParent(.ArrayInitializer, StringHandle.empty, @intCast(p.peekLeft(1).offset));
+                    if (!p.matchToken(.rcurly)) {
+                        parseArrayElement(p);
+                        while (p.choice(.comma)) {
+                            if (p.matchToken(.rcurly)) break;
+                            parseArrayElement(p);
+                        }
+                    }
+                    p.expectToken(.rcurly);
+                    p.closeParent(init_node, p.last());
+                }
+            } else {
+                // new Type[size] - array with size
+                parseExpression(p);
+                p.expectToken(.rbracket);
+
+                // Handle additional dimensions: new int[x][y] or new int[x][]
+                while (p.matchToken(.lbracket)) {
+                    p.advance();
+                    if (!p.matchToken(.rbracket)) {
+                        parseExpression(p);
+                    }
+                    p.expectToken(.rbracket);
+                }
+            }
+        }
+    } else {
+        // Constructor call: new Type(args)
+        parseTypeWithoutArrayDimensions(p);
+
+        if (p.matchToken(.lparen)) {
+            parseArgumentList(p);
+
+            // Check for anonymous class body
+            if (p.matchToken(.lcurly)) {
+                const anon_node = p.openParent(.AnonymousClass, StringHandle.empty, @intCast(p.peek().offset));
+                p.advance(); // consume {
+                while (!p.matchToken(.rcurly) and p.peek().type != .eof) {
+                    parseClassMember(p);
+                }
+                p.expectToken(.rcurly);
+                p.closeParent(anon_node, p.last());
+            }
+        }
+    }
+
+    p.closeParent(new_node, p.last());
+}
+
+/// Check if the new expression is creating an array (new Type[...])
+fn looksLikeArrayCreation(p: *Parser) bool {
+    var offset: usize = 0;
+
+    // Skip the type name
+    const first_tok = p.peekRight(offset);
+    if (first_tok.isTypeOrIdentifier() or isTypeKeywordToken(first_tok.type)) {
+        offset += 1;
+    } else {
+        return false;
+    }
+
+    // Skip qualified names and generics
+    while (offset < 30) {
+        const tok = p.peekRight(offset);
+        if (tok.type == .dot) {
+            offset += 1;
+            if (p.peekRight(offset).type == .identifier) {
+                offset += 1;
+            } else {
+                break;
+            }
+        } else if (tok.type == .lessthan) {
+            // Skip generic parameters
+            var depth: u32 = 1;
+            offset += 1;
+            while (depth > 0 and offset < 50) {
+                const inner = p.peekRight(offset);
+                if (inner.type == .lessthan) depth += 1;
+                if (inner.type == .greaterthan) depth -= 1;
+                if (inner.type == .rshift) {
+                    if (depth >= 2) {
+                        depth -= 2;
+                    } else {
+                        break; // Shift operator, not generic closing
+                    }
+                }
+                if (inner.type == .urshift) {
+                    if (depth >= 3) {
+                        depth -= 3;
+                    } else {
+                        break; // Shift operator, not generic closing
+                    }
+                }
+                if (inner.type == .eof) return false;
+                offset += 1;
+            }
+        } else {
+            break;
+        }
+    }
+
+    // Check if next token is [ (array creation)
+    return p.peekRight(offset).type == .lbracket;
+}
+
+fn isTypeKeywordToken(tok_type: Tokenizer.TokenType) bool {
+    return switch (tok_type) {
+        .int_keyword, .long_keyword, .float_keyword, .double_keyword, .boolean_keyword, .byte_keyword, .char_keyword, .short_keyword => true,
+        else => false,
+    };
+}
+
+/// Parse type and emit it as ArrayType (for array creation expressions)
+fn parseTypeAsArrayType(p: *Parser) void {
+    var type_str: ?StringHandle = null;
+    var type_offset: u32 = 0;
+
+    if (isTypeKeyword(p)) {
+        const tok = p.peek();
+        type_str = tok.str;
+        type_offset = @intCast(tok.offset);
+        p.advance();
+    } else if (p.matchToken(.identifier)) {
+        const first = p.consumeToken(.identifier).?;
+        type_str = first.str;
+        type_offset = @intCast(first.offset);
+
+        // Handle qualified types
+        while (p.matchToken(.dot)) {
+            p.advance();
+            if (p.matchToken(.identifier)) {
+                const last = p.consumeToken(.identifier).?;
+                type_str = last.str;
+                type_offset = @intCast(last.offset);
+            }
+        }
+    } else {
+        return;
+    }
+
+    // Handle generic type parameters <...>
+    if (p.matchToken(.lessthan)) {
+        const generic_node = p.openParent(.GenericType, type_str orelse .empty, type_offset);
+
+        p.advance();
+        var depth: u32 = 1;
+        while (depth > 0 and p.peek().type != .eof) {
+            const tok_type = p.peek().type;
+            if (tok_type == .lessthan) {
+                depth += 1;
+                p.advance();
+            } else if (tok_type == .greaterthan) {
+                depth -= 1;
+                p.advance();
+            } else if (tok_type == .rshift) {
+                // >> in generics context means two closing >
+                if (depth >= 2) {
+                    depth -= 2;
+                    p.advance();
+                } else {
+                    break; // Shift operator, not generic closing
+                }
+            } else if (tok_type == .urshift) {
+                // >>> in generics context means three closing >
+                if (depth >= 3) {
+                    depth -= 3;
+                    p.advance();
+                } else {
+                    break; // Shift operator, not generic closing
+                }
+            } else {
+                p.advance();
+            }
+        }
+
+        p.closeParent(generic_node, p.last());
+        // Change to ArrayType since we're in array creation
+        const last_node_idx = @intFromEnum(p.ast.last());
+        p.ast.nodes.items(.tag)[last_node_idx] = .ArrayType;
+    } else if (type_str) |str| {
+        p.addSibling(.ArrayType, str, type_offset);
+    }
+}
+
+/// Check if a token type is a binary operator
+fn isBinaryOperator(tok_type: Tokenizer.TokenType) bool {
+    return switch (tok_type) {
+        // Arithmetic
+        .plus, .minus, .star, .slash, .percent => true,
+        // Comparison
+        .equalequal, .notequal, .lessthan, .greaterthan, .lessthanorequal, .greaterthanorequal => true,
+        // Logical
+        .ampersandampersand, .pipepipe => true,
+        // Bitwise
+        .ampersand, .pipe, .caret, .lshift, .rshift, .urshift => true,
+        else => false,
+    };
 }

@@ -7,13 +7,18 @@ const State = enum {
     numeric,
     numeric_zero,
     numeric_hex,
+    numeric_hex_dot,
+    numeric_hex_exponent,
+    numeric_hex_exponent_digits,
     numeric_octal,
     numeric_binary,
     numeric_decimal,
     numeric_exponent,
     identifier,
+    identifier_unicode,
     string_double,
     string_single,
+    text_block,
 };
 
 pub const Token = struct {
@@ -93,9 +98,21 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
     tokenize_loop: switch (State.start) {
         .start => switch (text[i]) {
             //Single char tokens (without quotes)
-            '(', ')', '{', '}', '[', ']', ';', ',', '.' => |c| {
+            '(', ')', '{', '}', '[', ']', ';', ',', '^' => |c| {
                 const str = try string_table.put(text[i .. i + 1]);
-                try tokens.append(gpa, .{ .str = str, .offset = i, .length = 1, .type = Constants.get(&.{c}) orelse std.debug.panic("unkown char {c} {d}", .{ c, c }) });
+                try tokens.append(gpa, .{ .str = str, .offset = i, .length = 1, .type = Constants.get(&.{c}) orelse std.debug.panic("unknown char {c} {d}", .{ c, c }) });
+                i += 1;
+                continue :tokenize_loop .start;
+            },
+            '.' => {
+                // Check if this is a float literal like .5
+                if (i + 1 < text.len and std.ascii.isDigit(text[i + 1])) {
+                    next_token = .{ .offset = i, .length = undefined, .type = .number, .str = undefined };
+                    i += 1;
+                    continue :tokenize_loop .numeric_decimal;
+                }
+                const str = try string_table.put(".");
+                try tokens.append(gpa, .{ .str = str, .offset = i, .length = 1, .type = Constants.get(".").? });
                 i += 1;
                 continue :tokenize_loop .start;
             },
@@ -121,6 +138,17 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 continue :tokenize_loop .start;
             },
             '"' => {
+                // Check for text block (triple quotes)
+                if (i + 2 < text.len and text[i + 1] == '"' and text[i + 2] == '"') {
+                    i += 3;
+                    // Skip to end of line (text block content starts after newline)
+                    while (i < text.len and text[i] != '\n') {
+                        i += 1;
+                    }
+                    if (i < text.len) i += 1; // skip the newline
+                    next_token = .{ .offset = i, .length = undefined, .type = .string_literal, .str = undefined };
+                    continue :tokenize_loop .text_block;
+                }
                 next_token = .{ .offset = i + 1, .length = undefined, .type = .doublequote, .str = undefined };
                 i += 1;
                 continue :tokenize_loop .string_double;
@@ -130,7 +158,7 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 i += 1;
                 continue :tokenize_loop .string_single;
             },
-            'a'...'z', 'A'...'Z' => {
+            'a'...'z', 'A'...'Z', '_', '$' => {
                 next_token = .{ .offset = i, .length = undefined, .type = .identifier, .str = undefined };
                 continue :tokenize_loop .identifier;
             },
@@ -143,11 +171,26 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 next_token = .{ .offset = i, .length = undefined, .type = .number, .str = undefined };
                 continue :tokenize_loop .numeric;
             },
-            ' ', '\t', '\n' => {
+            ' ', '\t', '\n', '\r', 0x0c => {
+                // 0x0c is form feed (\f)
                 i += 1;
                 continue :tokenize_loop .start;
             },
             '@' => {
+                // Check for @interface (annotation type declaration)
+                if (i + 10 <= text.len and std.mem.eql(u8, text[i .. i + 10], "@interface")) {
+                    // Make sure it's not followed by an identifier char
+                    const next_char = if (i + 10 < text.len) text[i + 10] else 0;
+                    const is_ident_char = (next_char >= 'a' and next_char <= 'z') or
+                        (next_char >= 'A' and next_char <= 'Z') or
+                        (next_char >= '0' and next_char <= '9') or next_char == '_' or next_char == '$';
+                    if (!is_ident_char) {
+                        const str = try string_table.put("@interface");
+                        try tokens.append(gpa, .{ .str = str, .offset = i, .length = 10, .type = .at_interface_keyword });
+                        i += 10;
+                        continue :tokenize_loop .start;
+                    }
+                }
                 const str = try string_table.put("@");
                 try tokens.append(gpa, .{ .str = str, .offset = i, .length = 0, .type = .at });
                 i += 1;
@@ -253,10 +296,18 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 continue :tokenize_loop .start;
             },
             0 => break :tokenize_loop,
+            // UTF-8 multi-byte sequences (used in identifiers, comments, strings)
+            // 0xC0-0xDF: 2-byte, 0xE0-0xEF: 3-byte, 0xF0-0xF7: 4-byte
+            0xC0...0xDF, 0xE0...0xEF, 0xF0...0xF7 => {
+                // Treat as start of identifier containing Unicode
+                next_token = .{ .offset = i, .length = undefined, .type = .identifier, .str = undefined };
+                i += 1;
+                continue :tokenize_loop .identifier_unicode;
+            },
             else => std.debug.panic("Unknown token '{c}' '{d}' at pos {d}", .{ text[i], text[i], i }),
         },
         .numeric => switch (text[i]) {
-            '0'...'9' => {
+            '0'...'9', '_' => {
                 i += 1;
                 continue :tokenize_loop .numeric;
             },
@@ -372,6 +423,26 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 i += 1;
                 continue :tokenize_loop .start;
             },
+            'f', 'F' => {
+                next_token.type = .number_float;
+                const token_str = text[next_token.offset .. i + 1];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset + 1;
+                try tokens.append(gpa, next_token);
+                i += 1;
+                continue :tokenize_loop .start;
+            },
+            'd', 'D' => {
+                next_token.type = .number_double;
+                const token_str = text[next_token.offset .. i + 1];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset + 1;
+                try tokens.append(gpa, next_token);
+                i += 1;
+                continue :tokenize_loop .start;
+            },
             0 => {
                 next_token.type = .number;
                 const token_str = text[next_token.offset..i];
@@ -392,9 +463,17 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
             },
         },
         .numeric_hex => switch (text[i]) {
-            '0'...'9', 'a'...'f', 'A'...'F' => {
+            '0'...'9', 'a'...'f', 'A'...'F', '_' => {
                 i += 1;
                 continue :tokenize_loop .numeric_hex;
+            },
+            '.' => {
+                i += 1;
+                continue :tokenize_loop .numeric_hex_dot;
+            },
+            'p', 'P' => {
+                i += 1;
+                continue :tokenize_loop .numeric_hex_exponent;
             },
             'l', 'L' => {
                 next_token.type = .number_long;
@@ -417,6 +496,90 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
             },
             else => {
                 next_token.type = .number;
+                const token_str = text[next_token.offset..i];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset;
+                try tokens.append(gpa, next_token);
+                continue :tokenize_loop .start;
+            },
+        },
+        .numeric_hex_dot => switch (text[i]) {
+            '0'...'9', 'a'...'f', 'A'...'F', '_' => {
+                i += 1;
+                continue :tokenize_loop .numeric_hex_dot;
+            },
+            'p', 'P' => {
+                i += 1;
+                continue :tokenize_loop .numeric_hex_exponent;
+            },
+            else => {
+                // Malformed hex float, emit what we have
+                next_token.type = .number_double;
+                const token_str = text[next_token.offset..i];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset;
+                try tokens.append(gpa, next_token);
+                continue :tokenize_loop .start;
+            },
+        },
+        .numeric_hex_exponent => switch (text[i]) {
+            '+', '-' => {
+                i += 1;
+                continue :tokenize_loop .numeric_hex_exponent_digits;
+            },
+            '0'...'9' => {
+                i += 1;
+                continue :tokenize_loop .numeric_hex_exponent_digits;
+            },
+            else => {
+                // Malformed hex float, emit what we have
+                next_token.type = .number_double;
+                const token_str = text[next_token.offset..i];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset;
+                try tokens.append(gpa, next_token);
+                continue :tokenize_loop .start;
+            },
+        },
+        .numeric_hex_exponent_digits => switch (text[i]) {
+            '0'...'9', '_' => {
+                i += 1;
+                continue :tokenize_loop .numeric_hex_exponent_digits;
+            },
+            'f', 'F' => {
+                next_token.type = .number_float;
+                const token_str = text[next_token.offset .. i + 1];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset + 1;
+                try tokens.append(gpa, next_token);
+                i += 1;
+                continue :tokenize_loop .start;
+            },
+            'd', 'D' => {
+                next_token.type = .number_double;
+                const token_str = text[next_token.offset .. i + 1];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset + 1;
+                try tokens.append(gpa, next_token);
+                i += 1;
+                continue :tokenize_loop .start;
+            },
+            0 => {
+                next_token.type = .number_double;
+                const token_str = text[next_token.offset..i];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset;
+                try tokens.append(gpa, next_token);
+                break :tokenize_loop;
+            },
+            else => {
+                next_token.type = .number_double;
                 const token_str = text[next_token.offset..i];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
@@ -460,7 +623,7 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
             },
         },
         .numeric_binary => switch (text[i]) {
-            '0', '1' => {
+            '0', '1', '_' => {
                 i += 1;
                 continue :tokenize_loop .numeric_binary;
             },
@@ -589,9 +752,14 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
             },
         },
         .identifier => switch (text[i]) {
-            'a'...'z', 'A'...'Z', '0'...'9', '_' => {
+            'a'...'z', 'A'...'Z', '0'...'9', '_', '$' => {
                 i += 1;
                 continue :tokenize_loop .identifier;
+            },
+            // UTF-8 multi-byte sequences in identifiers
+            0x80...0xBF, 0xC0...0xDF, 0xE0...0xEF, 0xF0...0xF7 => {
+                i += 1;
+                continue :tokenize_loop .identifier_unicode;
             },
             0 => {
                 const token_str = text[next_token.offset..i];
@@ -605,6 +773,35 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
             else => {
                 const token_str = text[next_token.offset..i];
                 next_token.type = Constants.get(token_str) orelse .identifier;
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset;
+                try tokens.append(gpa, next_token);
+                continue :tokenize_loop .start;
+            },
+        },
+        .identifier_unicode => switch (text[i]) {
+            'a'...'z', 'A'...'Z', '0'...'9', '_', '$' => {
+                i += 1;
+                continue :tokenize_loop .identifier_unicode;
+            },
+            // UTF-8 continuation bytes and lead bytes
+            0x80...0xBF, 0xC0...0xDF, 0xE0...0xEF, 0xF0...0xF7 => {
+                i += 1;
+                continue :tokenize_loop .identifier_unicode;
+            },
+            0 => {
+                const token_str = text[next_token.offset..i];
+                next_token.type = .identifier;
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.length = i - next_token.offset;
+                try tokens.append(gpa, next_token);
+                break :tokenize_loop;
+            },
+            else => {
+                const token_str = text[next_token.offset..i];
+                next_token.type = .identifier;
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
                 next_token.length = i - next_token.offset;
@@ -664,6 +861,47 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 continue :tokenize_loop .string_single;
             },
         },
+        .text_block => {
+            // Check for EOF
+            if (i >= text.len) {
+                std.debug.panic("Unterminated text block", .{});
+            }
+            // Look for closing """ (but not \""" which is escaped quote + two quotes)
+            // We need 3+ consecutive quotes where the first is NOT escaped
+            if (text[i] == '"') {
+                // Check if this quote is escaped (preceded by odd number of backslashes)
+                var backslash_count: usize = 0;
+                var j = i;
+                while (j > next_token.offset and text[j - 1] == '\\') {
+                    backslash_count += 1;
+                    j -= 1;
+                }
+                const is_escaped = (backslash_count % 2) == 1;
+
+                // Count consecutive quotes
+                var quote_count: usize = 0;
+                var k = i;
+                while (k < text.len and text[k] == '"') {
+                    quote_count += 1;
+                    k += 1;
+                }
+
+                // If not escaped and we have 3+ quotes, close the text block
+                // For \"""" (escaped quote + 3 quotes), skip the escaped quote and close at the next 3
+                if (!is_escaped and quote_count >= 3) {
+                    const token_str = text[next_token.offset..i];
+                    const handle = try string_table.put(token_str);
+                    next_token.str = handle;
+                    next_token.type = .string_literal;
+                    next_token.length = i - next_token.offset;
+                    try tokens.append(gpa, next_token);
+                    i += 3; // consume exactly 3 quotes
+                    continue :tokenize_loop .start;
+                }
+            }
+            i += 1;
+            continue :tokenize_loop .text_block;
+        },
     }
     return .{ .tokens = tokens, .index = 0 };
 }
@@ -713,12 +951,14 @@ pub const TokenType = enum {
     transient_keyword,
     catch_keyword,
     extends_keyword,
+    sealed_keyword,
     int_keyword,
     short_keyword,
     try_keyword,
     char_keyword,
     final_keyword,
     interface_keyword,
+    at_interface_keyword,
     static_keyword,
     class_keyword,
     finally_keyword,
@@ -848,6 +1088,8 @@ const Constants = std.StaticStringMap(TokenType).initComptime(.{
     .{ "transient", .transient_keyword },
     .{ "catch", .catch_keyword },
     .{ "extends", .extends_keyword },
+    .{ "sealed", .sealed_keyword },
+    // "permits" is a contextual keyword - handled as identifier and checked in grammar
     .{ "float", .float_keyword },
     .{ "try", .try_keyword },
     .{ "final", .final_keyword },
@@ -898,9 +1140,13 @@ const Constants = std.StaticStringMap(TokenType).initComptime(.{
     .{ "&=", .ampersandequal },
     .{ "|=", .pipeequal },
     .{ "^=", .caretequal },
+    .{ "^", .caret },
     .{ "<<=", .lshiftequal },
-    .{ ">>=", .rshiftequal },
+    .{ "<<", .lshift },
     .{ ">>>=", .urshiftequal },
+    .{ ">>>", .urshift },
+    .{ ">>=", .rshiftequal },
+    .{ ">>", .rshift },
     .{ "~", .tilde },
 });
 
@@ -1035,4 +1281,44 @@ test "hex long literal" {
     const tokens = try tokenize(code, &string_table, gpa);
     const token_types = try extract(gpa, Token, tokens.tokens.items, "type");
     try std.testing.expectEqualSlices(TokenType, &expected, token_types);
+}
+
+test "hex float literal" {
+    var debug_alloc: std.heap.DebugAllocator(.{}) = .init;
+    const gpa = debug_alloc.allocator();
+    var string_table = StringTable.init(gpa);
+
+    const code = "double x = 0x1.0p10;\x00";
+    const expected = [_]TokenType{
+        .double_keyword,
+        .identifier,
+        .equal,
+        .number_double,
+        .semicolon,
+    };
+
+    const tokens = try tokenize(code, &string_table, gpa);
+    const token_types = try extract(gpa, Token, tokens.tokens.items, "type");
+    try std.testing.expectEqualSlices(TokenType, &expected, token_types);
+    try std.testing.expectEqualStrings("0x1.0p10", string_table.toSlice(tokens.tokens.items[3].str));
+}
+
+test "hex float literal with negative exponent" {
+    var debug_alloc: std.heap.DebugAllocator(.{}) = .init;
+    const gpa = debug_alloc.allocator();
+    var string_table = StringTable.init(gpa);
+
+    const code = "float x = 0xABp-5f;\x00";
+    const expected = [_]TokenType{
+        .float_keyword,
+        .identifier,
+        .equal,
+        .number_float,
+        .semicolon,
+    };
+
+    const tokens = try tokenize(code, &string_table, gpa);
+    const token_types = try extract(gpa, Token, tokens.tokens.items, "type");
+    try std.testing.expectEqualSlices(TokenType, &expected, token_types);
+    try std.testing.expectEqualStrings("0xABp-5f", string_table.toSlice(tokens.tokens.items[3].str));
 }
