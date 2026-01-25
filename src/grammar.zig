@@ -85,6 +85,135 @@ const GenericScanner = struct {
 };
 
 // ============================================================================
+// Generic Content Parsing
+// ============================================================================
+// Unified helper for parsing the contents of generic type parameters <...>.
+// Handles depth tracking, >>/>>> disambiguation, and optional AST emission.
+
+const GenericParseMode = enum {
+    /// Just skip past generic contents, no AST emission
+    skip,
+    /// Emit Type nodes for each type parameter
+    emit_types,
+};
+
+/// Parse the contents of generic type parameters after the opening <.
+/// Caller must have already consumed the <. This function parses until
+/// the matching > (handling >> and >>> appropriately).
+fn parseGenericContents(p: *Parser, mode: GenericParseMode) void {
+    var depth: u32 = 1;
+    var last_type_str: ?StringHandle = null;
+    var last_type_offset: u32 = 0;
+
+    while (depth > 0 and p.peek().type != .eof) {
+        const tok_type = p.peek().type;
+        const tok = p.peek();
+
+        if (tok_type == .lessthan) {
+            depth += 1;
+            p.advance();
+        } else if (tok_type == .greaterthan) {
+            depth -= 1;
+            if (depth == 0) {
+                if (mode == .emit_types) {
+                    if (last_type_str) |str| {
+                        p.addSibling(.Type, str, last_type_offset);
+                    }
+                }
+                p.advance();
+                break;
+            }
+            p.advance();
+        } else if (tok_type == .rshift) {
+            // >> in generics context means two closing >
+            if (depth >= 2) {
+                depth -= 2;
+                if (depth == 0) {
+                    if (mode == .emit_types) {
+                        if (last_type_str) |str| {
+                            p.addSibling(.Type, str, last_type_offset);
+                        }
+                    }
+                    p.advance();
+                    break;
+                }
+                p.advance();
+            } else {
+                break; // Shift operator, not generic closing
+            }
+        } else if (tok_type == .urshift) {
+            // >>> in generics context means three closing >
+            if (depth >= 3) {
+                depth -= 3;
+                if (depth == 0) {
+                    if (mode == .emit_types) {
+                        if (last_type_str) |str| {
+                            p.addSibling(.Type, str, last_type_offset);
+                        }
+                    }
+                    p.advance();
+                    break;
+                }
+                p.advance();
+            } else {
+                break; // Shift operator, not generic closing
+            }
+        } else if (mode == .emit_types) {
+            // Only process these tokens in emit mode
+            if (tok_type == .identifier) {
+                last_type_str = tok.str;
+                last_type_offset = @intCast(tok.offset);
+                p.advance();
+            } else if (isTypeKeywordToken(tok_type)) {
+                last_type_str = tok.str;
+                last_type_offset = @intCast(tok.offset);
+                p.advance();
+            } else if (tok_type == .dot or tok_type == .lbracket or tok_type == .rbracket) {
+                p.advance();
+            } else if (tok_type == .question) {
+                // Wildcard: ? or ? extends T or ? super T
+                p.addSibling(.Type, tok.str, @intCast(tok.offset));
+                p.advance();
+            } else if (tok_type == .extends_keyword or tok_type == .super_keyword) {
+                p.advance();
+            } else if (tok_type == .comma) {
+                if (last_type_str) |str| {
+                    p.addSibling(.Type, str, last_type_offset);
+                    last_type_str = null;
+                }
+                p.advance();
+            } else if (tok_type == .at) {
+                parseAnnotation(p);
+            } else {
+                p.advance();
+            }
+        } else {
+            // Skip mode - just advance
+            p.advance();
+        }
+    }
+}
+
+// ============================================================================
+// Varargs Helper
+// ============================================================================
+// Java varargs are represented as three consecutive dots: Type... name
+
+/// Check if the current position is a varargs indicator (...)
+fn isVarargs(p: *Parser) bool {
+    return p.matchToken(.dot) and
+        p.matchTokenRight(.dot, 1) and
+        p.matchTokenRight(.dot, 2);
+}
+
+/// Consume the varargs indicator (...). Call only after isVarargs() returns true.
+fn consumeVarargs(p: *Parser) void {
+    p.advance(); // first dot
+    p.advance(); // second dot
+    p.advance(); // third dot
+}
+
+// ============================================================================
 // Error Recovery
 // ============================================================================
 // When the parser encounters unexpected tokens, it synchronizes to known
@@ -473,9 +602,7 @@ fn parsePackageDecl(p: *Parser) void {
 /// ImportDeclaration: SingleTypeImportDeclaration | TypeImportOnDemandDeclaration
 ///                  | SingleStaticImportDeclaration | StaticImportOnDemandDeclaration
 fn parseImportDecl(p: *Parser) void {
-    if (!p.matchToken(.import_keyword)) return;
-
-    const import_tok = p.consumeToken(.import_keyword).?;
+    const import_tok = p.consumeToken(.import_keyword) orelse return;
     const import_node = p.openParent(.ImportDecl, import_tok.str, @intCast(import_tok.offset));
 
     // Optional static keyword (consumed but not stored separately)
@@ -662,6 +789,11 @@ fn parseAnnotationValue(p: *Parser) void {
 /// JLS §7.6 - Top Level Type Declarations
 /// TypeDeclaration: ClassDeclaration | InterfaceDeclaration | ;
 fn parseTypeDeclaration(p: *Parser) void {
+    // Parse annotations first (e.g., @SuppressWarnings before public class)
+    while (p.matchToken(.at)) {
+        parseAnnotation(p);
+    }
+
     const mods = collectModifiers(p);
 
     const tok = p.peek();
@@ -1056,10 +1188,8 @@ fn parseParameterList(p: *Parser) void {
         }
 
         // Handle varargs: Type... name
-        if (p.matchToken(.dot) and p.matchTokenRight(.dot, 1) and p.matchTokenRight(.dot, 2)) {
-            p.advance(); // skip first dot
-            p.advance(); // skip second dot
-            p.advance(); // skip third dot
+        if (isVarargs(p)) {
+            consumeVarargs(p);
         }
 
         // Parse parameter name (var and sealed are valid as parameter names)
@@ -1268,7 +1398,10 @@ fn parseEnhancedForStatement(p: *Parser, for_tok: Token) void {
     parseType(p);
 
     // Parse variable name
-    const name_tok = p.consumeToken(.identifier) orelse return;
+    const name_tok = p.consumeToken(.identifier) orelse {
+        p.closeParent(for_node, p.last());
+        return;
+    };
     p.addSibling(.LocalVariableDeclaration, name_tok.str, @intCast(name_tok.offset));
 
     // Expect colon
@@ -1551,6 +1684,7 @@ fn parseAssignment(p: *Parser) void {
         // Parse variable name
         // var is a valid identifier
         if (p.peek().type != .identifier and p.peek().type != .var_keyword) {
+            p.closeParent(expr_node, p.last());
             return;
         }
         const name_tok = p.peek();
@@ -1670,103 +1804,8 @@ fn parseTypeWithoutArrayDimensions(p: *Parser) void {
     // Handle generic type parameters <...>
     if (p.matchToken(.lessthan)) {
         const generic_node = p.openParent(.GenericType, type_str orelse .empty, type_offset);
-
         p.advance();
-        // Parse generic type parameters
-        var depth: u32 = 1;
-        var last_type_str: ?StringHandle = null;
-        var last_type_offset: u32 = 0;
-
-        while (depth > 0 and p.peek().type != .eof) {
-            const tok_type = p.peek().type;
-            const tok = p.peek();
-
-            // Parse type parameters as identifiers/types
-            if (tok_type == .identifier) {
-                // Track the last identifier (in case of qualified names)
-                last_type_str = tok.str;
-                last_type_offset = @intCast(tok.offset);
-                p.advance();
-            } else if (isTypeKeywordToken(tok_type)) {
-                // Primitive type in generic (e.g., byte in List<byte[]>)
-                last_type_str = tok.str;
-                last_type_offset = @intCast(tok.offset);
-                p.advance();
-            } else if (tok_type == .dot) {
-                // Skip dots in qualified names within generics
-                p.advance();
-            } else if (tok_type == .lbracket or tok_type == .rbracket) {
-                // Array brackets in generic type parameter (e.g., byte[])
-                p.advance();
-            } else if (tok_type == .question) {
-                // Wildcard: ? or ? extends T or ? super T
-                p.advance();
-            } else if (tok_type == .extends_keyword or tok_type == .super_keyword) {
-                // Bounded wildcard
-                p.advance();
-            } else if (tok_type == .comma) {
-                // Comma signals end of this type parameter
-                if (last_type_str) |str| {
-                    p.addSibling(.Type, str, last_type_offset);
-                    last_type_str = null;
-                }
-                p.advance();
-            } else if (tok_type == .lessthan) {
-                depth += 1;
-                p.advance();
-            } else if (tok_type == .greaterthan) {
-                depth -= 1;
-                if (depth == 0) {
-                    // Add the last type parameter before closing
-                    if (last_type_str) |str| {
-                        p.addSibling(.Type, str, last_type_offset);
-                    }
-                    p.advance();
-                    break;
-                }
-                p.advance();
-            } else if (tok_type == .rshift) {
-                // >> in generics context means two closing >
-                // But only if depth >= 2, otherwise it's a shift operator
-                if (depth >= 2) {
-                    depth -= 2;
-                    if (depth == 0) {
-                        if (last_type_str) |str| {
-                            p.addSibling(.Type, str, last_type_offset);
-                        }
-                        p.advance();
-                        break;
-                    }
-                    p.advance();
-                } else {
-                    // This is a shift operator, not generic closing
-                    break;
-                }
-            } else if (tok_type == .urshift) {
-                // >>> in generics context means three closing >
-                // But only if depth >= 3, otherwise it's a shift operator
-                if (depth >= 3) {
-                    depth -= 3;
-                    if (depth == 0) {
-                        if (last_type_str) |str| {
-                            p.addSibling(.Type, str, last_type_offset);
-                        }
-                        p.advance();
-                        break;
-                    }
-                    p.advance();
-                } else {
-                    // This is a shift operator, not generic closing
-                    break;
-                }
-            } else if (tok_type == .at) {
-                // Type annotation in generic: List<@Anno T> or List<@Anno ? extends T>
-                parseAnnotation(p);
-            } else {
-                p.advance();
-            }
-        }
-
+        parseGenericContents(p, .emit_types);
         p.closeParent(generic_node, p.last());
     } else if (type_str) |str| {
         p.addSibling(.Type, str, type_offset);
@@ -1817,104 +1856,8 @@ fn parseType(p: *Parser) void {
     // Handle generic type parameters <...>
     if (p.matchToken(.lessthan)) {
         const generic_node = p.openParent(.GenericType, type_str orelse .empty, type_offset);
-
         p.advance();
-        // Parse generic type parameters
-        var depth: u32 = 1;
-        var last_type_str: ?StringHandle = null;
-        var last_type_offset: u32 = 0;
-
-        while (depth > 0 and p.peek().type != .eof) {
-            const tok_type = p.peek().type;
-            const tok = p.peek();
-
-            // Parse type parameters as identifiers/types
-            if (tok_type == .identifier) {
-                // Track the last identifier (in case of qualified names)
-                last_type_str = tok.str;
-                last_type_offset = @intCast(tok.offset);
-                p.advance();
-            } else if (isTypeKeywordToken(tok_type)) {
-                // Primitive type in generic (e.g., byte in List<byte[]>)
-                last_type_str = tok.str;
-                last_type_offset = @intCast(tok.offset);
-                p.advance();
-            } else if (tok_type == .dot) {
-                // Skip dots in qualified names within generics
-                p.advance();
-            } else if (tok_type == .lbracket or tok_type == .rbracket) {
-                // Array brackets in generic type parameter (e.g., byte[])
-                p.advance();
-            } else if (tok_type == .question) {
-                // Wildcard: ? or ? extends T or ? super T
-                p.addSibling(.Type, tok.str, @intCast(tok.offset));
-                p.advance();
-            } else if (tok_type == .extends_keyword or tok_type == .super_keyword) {
-                // Bounded wildcard
-                p.advance();
-            } else if (tok_type == .comma) {
-                // Comma signals end of this type parameter
-                if (last_type_str) |str| {
-                    p.addSibling(.Type, str, last_type_offset);
-                    last_type_str = null;
-                }
-                p.advance();
-            } else if (tok_type == .lessthan) {
-                depth += 1;
-                p.advance();
-            } else if (tok_type == .greaterthan) {
-                depth -= 1;
-                if (depth == 0) {
-                    // Add the last type parameter before closing
-                    if (last_type_str) |str| {
-                        p.addSibling(.Type, str, last_type_offset);
-                    }
-                    p.advance();
-                    break;
-                }
-                p.advance();
-            } else if (tok_type == .rshift) {
-                // >> in generics context means two closing >
-                // But only if depth >= 2, otherwise it's a shift operator
-                if (depth >= 2) {
-                    depth -= 2;
-                    if (depth == 0) {
-                        if (last_type_str) |str| {
-                            p.addSibling(.Type, str, last_type_offset);
-                        }
-                        p.advance();
-                        break;
-                    }
-                    p.advance();
-                } else {
-                    // This is a shift operator, not generic closing
-                    break;
-                }
-            } else if (tok_type == .urshift) {
-                // >>> in generics context means three closing >
-                // But only if depth >= 3, otherwise it's a shift operator
-                if (depth >= 3) {
-                    depth -= 3;
-                    if (depth == 0) {
-                        if (last_type_str) |str| {
-                            p.addSibling(.Type, str, last_type_offset);
-                        }
-                        p.advance();
-                        break;
-                    }
-                    p.advance();
-                } else {
-                    // This is a shift operator, not generic closing
-                    break;
-                }
-            } else if (tok_type == .at) {
-                // Type annotation in generic: List<@Anno T> or List<@Anno ? extends T>
-                parseAnnotation(p);
-            } else {
-                p.advance();
-            }
-        }
-
+        parseGenericContents(p, .emit_types);
         p.closeParent(generic_node, p.last());
 
         // Handle qualified type after generic: Outer<T>.Inner or Outer<T>.@Anno Inner
@@ -2020,13 +1963,25 @@ fn parseAnnotationDeclaration(p: *Parser, mods: Modifiers) void {
             parseAnnotation(p);
         }
 
-        // Collect modifiers (public, abstract, etc.)
-        _ = collectModifiers(p);
-
-        // Check for nested types
+        // Check for nested types BEFORE consuming modifiers
+        // (parseClassMember handles its own annotations and modifiers)
         if (p.matchToken(.class_keyword) or p.matchToken(.interface_keyword) or
             p.matchToken(.enum_keyword) or p.matchToken(.at_interface_keyword))
         {
+            parseClassMember(p);
+            continue;
+        }
+
+        // For annotation elements, consume and discard modifiers
+        // (annotation elements are implicitly public abstract)
+        _ = collectModifiers(p);
+
+        // Check for nested types that might appear after modifiers
+        if (p.matchToken(.class_keyword) or p.matchToken(.interface_keyword) or
+            p.matchToken(.enum_keyword) or p.matchToken(.at_interface_keyword))
+        {
+            // Modifiers already consumed - this is a bug in source code,
+            // but we still need to parse the nested type
             parseClassMember(p);
             continue;
         }
@@ -2160,10 +2115,8 @@ fn parseRecordDeclaration(p: *Parser, mods: Modifiers) void {
         parseType(p);
 
         // Handle varargs: Type... name
-        if (p.matchToken(.dot) and p.matchTokenRight(.dot, 1) and p.matchTokenRight(.dot, 2)) {
-            p.advance(); // skip first dot
-            p.advance(); // skip second dot
-            p.advance(); // skip third dot
+        if (isVarargs(p)) {
+            consumeVarargs(p);
         }
 
         // var is valid as a parameter name
@@ -2320,6 +2273,21 @@ fn collectModifiers(p: *Parser) Modifiers {
                 if (p.peekRight(1).type == .lparen) break;
                 mods.is_sealed = true;
             },
+            .identifier => {
+                // Check for non-sealed (hyphenated keyword): non-sealed
+                const name = p.strings.toSlice(token.str);
+                if (std.mem.eql(u8, name, "non") and
+                    p.peekRight(1).type == .minus and
+                    p.peekRight(2).type == .sealed_keyword)
+                {
+                    mods.is_non_sealed = true;
+                    p.advance(); // consume "non"
+                    p.advance(); // consume "-"
+                    // sealed_keyword will be consumed by the loop's p.advance()
+                } else {
+                    break;
+                }
+            },
             else => break,
         }
         p.advance();
@@ -2331,21 +2299,14 @@ fn collectModifiers(p: *Parser) Modifiers {
 fn skipTypeParameters(p: *Parser) void {
     if (!p.matchToken(.lessthan)) return;
     p.advance(); // consume <
-
-    var depth: u32 = 1;
-    while (depth > 0 and p.peek().type != .eof) {
-        const tok_type = p.peek().type;
-        if (tok_type == .lessthan) {
-            depth += 1;
-        } else if (GenericScanner.handleClosingToken(tok_type, depth)) |new_depth| {
-            depth = new_depth;
-        } else if (tok_type == .rshift or tok_type == .urshift) {
-            break; // Shift operator, not generic closing
-        }
-        p.advance();
-    }
+    parseGenericContents(p, .skip);
 }
 
+/// Check if current token is a primitive type keyword or `var`.
+/// Note: `var` is a reserved type name (Java 10+) for type inference, not a true
+/// primitive type. It's valid only in local variable declarations, for-loop inits,
+/// try-with-resources, and lambda parameters (Java 11+). Invalid uses (e.g., in
+/// method return types or `new` expressions) should be caught by semantic analysis.
 fn isTypeKeyword(p: *Parser) bool {
     const tok = p.peek();
     return switch (tok.type) {
@@ -2413,89 +2374,7 @@ fn parseQualifiedNameWithGenerics(p: *Parser) void {
             const generic_parent = @as(NodeIndex, @enumFromInt(last_node_idx));
 
             p.advance();
-            // Parse generic type parameters
-            var depth: u32 = 1;
-            var last_type_str: ?StringHandle = null;
-            var last_type_offset: u32 = 0;
-
-            while (depth > 0 and p.peek().type != .eof) {
-                const tok_type = p.peek().type;
-                const tok = p.peek();
-
-                // Parse type parameters as identifiers/types
-                if (tok_type == .identifier) {
-                    // Track the last identifier (in case of qualified names)
-                    last_type_str = tok.str;
-                    last_type_offset = @intCast(tok.offset);
-                    p.advance();
-                } else if (tok_type == .dot) {
-                    // Skip dots in qualified names within generics
-                    p.advance();
-                } else if (tok_type == .comma) {
-                    // Comma signals end of this type parameter
-                    if (last_type_str) |str| {
-                        p.addSibling(.Type, str, last_type_offset);
-                        last_type_str = null;
-                    }
-                    p.advance();
-                } else if (tok_type == .lessthan) {
-                    depth += 1;
-                    p.advance();
-                } else if (tok_type == .greaterthan) {
-                    depth -= 1;
-                    if (depth == 0) {
-                        // Add the last type parameter before closing
-                        if (last_type_str) |str| {
-                            p.addSibling(.Type, str, last_type_offset);
-                        }
-                        p.advance();
-                        break;
-                    }
-                    p.advance();
-                } else if (tok_type == .rshift) {
-                    // >> in generics context means two closing >
-                    depth -= 2;
-                    if (depth == 0) {
-                        if (last_type_str) |str| {
-                            p.addSibling(.Type, str, last_type_offset);
-                        }
-                        p.advance();
-                        break;
-                    }
-                    p.advance();
-                } else if (tok_type == .urshift) {
-                    // >>> in generics context means three closing >
-                    depth -= 3;
-                    if (depth == 0) {
-                        if (last_type_str) |str| {
-                            p.addSibling(.Type, str, last_type_offset);
-                        }
-                        p.advance();
-                        break;
-                    }
-                    p.advance();
-                } else if (tok_type == .at) {
-                    // Type annotation in generic: List<@Anno T>
-                    parseAnnotation(p);
-                } else if (tok_type == .question) {
-                    // Wildcard: ? or ? extends T or ? super T
-                    p.advance();
-                } else if (tok_type == .extends_keyword or tok_type == .super_keyword) {
-                    // Bounded wildcard
-                    p.advance();
-                } else if (tok_type == .lbracket or tok_type == .rbracket) {
-                    // Array brackets in generic type parameter
-                    p.advance();
-                } else if (isTypeKeywordToken(tok_type)) {
-                    // Primitive type in generic
-                    last_type_str = tok.str;
-                    last_type_offset = @intCast(tok.offset);
-                    p.advance();
-                } else {
-                    p.advance();
-                }
-            }
-
+            parseGenericContents(p, .emit_types);
             p.closeParent(generic_parent, p.last());
         }
     }
@@ -3010,38 +2889,8 @@ fn parseTypeAsArrayType(p: *Parser) void {
     // Handle generic type parameters <...>
     if (p.matchToken(.lessthan)) {
         const generic_node = p.openParent(.GenericType, type_str orelse .empty, type_offset);
-
         p.advance();
-        var depth: u32 = 1;
-        while (depth > 0 and p.peek().type != .eof) {
-            const tok_type = p.peek().type;
-            if (tok_type == .lessthan) {
-                depth += 1;
-                p.advance();
-            } else if (tok_type == .greaterthan) {
-                depth -= 1;
-                p.advance();
-            } else if (tok_type == .rshift) {
-                // >> in generics context means two closing >
-                if (depth >= 2) {
-                    depth -= 2;
-                    p.advance();
-                } else {
-                    break; // Shift operator, not generic closing
-                }
-            } else if (tok_type == .urshift) {
-                // >>> in generics context means three closing >
-                if (depth >= 3) {
-                    depth -= 3;
-                    p.advance();
-                } else {
-                    break; // Shift operator, not generic closing
-                }
-            } else {
-                p.advance();
-            }
-        }
-
+        parseGenericContents(p, .skip);
         p.closeParent(generic_node, p.last());
         // Change to ArrayType since we're in array creation
         const last_node_idx = @intFromEnum(p.ast.last());

@@ -1,12 +1,12 @@
 pub fn main() !void {
-    var debug_allocator: std.heap.DebugAllocator(.{
-        .enable_memory_limit = true,
-    }) = .init;
-    debug_allocator.requested_memory_limit = 2_000_000_000;
-    const gpa = debug_allocator.allocator();
+    //var debug_allocator: std.heap.DebugAllocator(.{
+    //    .enable_memory_limit = true,
+    //}) = .init;
+    //debug_allocator.requested_memory_limit = 2_000_000_000;
+    const gpa = std.heap.smp_allocator; //debug_allocator.allocator();
     var io_single_threaded = std.Io.Threaded.init_single_threaded;
     const io = io_single_threaded.io();
-    const project = "/var/home/mp/parser/elasticsearch";
+    const project = "/var/home/mp/parser/openjdk-jdk11";
 
     var string_table = StringTable.init(gpa);
     defer string_table.deinit();
@@ -37,7 +37,7 @@ pub fn main() !void {
         //    std.debug.print("watching directory {s}\n", .{rlpathz});
         //}
     }
-    std.debug.print("Memory usage {d}mb\n", .{Units.mb(debug_allocator.total_requested_bytes)});
+    //std.debug.print("Memory usage {d}mb\n", .{Units.mb(debug_allocator.total_requested_bytes)});
     std.debug.print("String table bytes {d}mb\n", .{Units.mb(string_table.string_bytes.capacity * @sizeOf(usize))});
     std.debug.print("String table meta {d}mb\n", .{Units.mb(string_table.string_table.capacity() * @sizeOf(u32))});
     try stats.print(gpa);
@@ -3086,6 +3086,8 @@ test "EvalFile.java" {
         \\  Identifier(javax)
         \\  Identifier(script)
         \\  Identifier(ScriptEngineManager)
+        \\Annotation(SuppressWarnings)
+        \\  Literal(javadoc)
         \\PublicClassDecl(EvalFile)
         \\  Type(void)
         \\  PublicStaticMethodDecl(main)
