@@ -8,6 +8,411 @@ const Ast = @import("Ast.zig");
 const NodeIndex = Ast.NodeIndex;
 const Parser = @import("Parser.zig");
 
+// ============================================================================
+// Lookahead Limits
+// ============================================================================
+// These constants define maximum token lookahead distances for various parsing
+// decisions. They prevent unbounded scanning while being large enough to handle
+// typical Java constructs. The limits are generous to accommodate:
+// - Deeply nested generics: Map<List<Map<A, B>>, Set<C>>
+// - Long qualified names: com.example.very.long.package.ClassName
+// - Complex type declarations with annotations and generics
+
+/// Maximum lookahead for simple type detection (qualified name without generics).
+/// Handles: com.example.pkg.ClassName (up to ~5 segments with dots)
+const MAX_SIMPLE_TYPE_LOOKAHEAD: usize = 10;
+
+/// Maximum lookahead for cast expressions and type parsing.
+/// Handles type + generic params: Map<String, Integer>
+const MAX_CAST_LOOKAHEAD: usize = 20;
+
+/// Maximum lookahead for control flow analysis (enhanced for-loop detection).
+/// Must scan past type + variable + potential generics to find : or ;
+const MAX_CONTROL_FLOW_LOOKAHEAD: usize = 30;
+
+/// Maximum lookahead for generic type parameters.
+/// Handles deeply nested generics: Map<List<Map<A, B>>, Set<List<C>>>
+const MAX_GENERIC_LOOKAHEAD: usize = 50;
+
+/// Maximum lookahead for complex declarations (arrays with multiple dimensions).
+/// Handles: Type<Generic>[][] identifier
+const MAX_DECLARATION_LOOKAHEAD: usize = 60;
+
+// ============================================================================
+// Generic Type Parameter Helpers
+// ============================================================================
+// Java's >> and >>> operators are ambiguous with nested generic type closing
+// brackets. These helpers handle the disambiguation by tracking angle bracket
+// depth and treating >> as two > and >>> as three > when appropriate.
+
+const GenericScanner = struct {
+    /// Handle a token that might close generic brackets.
+    /// Returns the new depth after processing the token.
+    /// Returns null if the token is a shift operator (not generic closing).
+    fn handleClosingToken(tok_type: Tokenizer.TokenType, depth: u32) ?u32 {
+        return switch (tok_type) {
+            .greaterthan => if (depth > 0) depth - 1 else null,
+            .rshift => if (depth >= 2) depth - 2 else null,
+            .urshift => if (depth >= 3) depth - 3 else null,
+            else => depth, // Not a closing token, depth unchanged
+        };
+    }
+
+    /// Skip past generic type parameters starting at the given offset.
+    /// Assumes the < has already been seen at offset-1.
+    /// Returns the offset after the closing >, or null if no valid generic found.
+    fn skipGenerics(p: *Parser, start_offset: usize, max_offset: usize) ?usize {
+        var offset = start_offset;
+        var depth: u32 = 1;
+
+        while (depth > 0 and offset < max_offset) {
+            const tok = p.peekRight(offset);
+            if (tok.type == .eof) return null;
+
+            if (tok.type == .lessthan) {
+                depth += 1;
+            } else if (handleClosingToken(tok.type, depth)) |new_depth| {
+                depth = new_depth;
+            } else if (tok.type == .rshift or tok.type == .urshift) {
+                // These are shift operators, not generic closing
+                return null;
+            }
+            offset += 1;
+        }
+
+        return if (depth == 0) offset else null;
+    }
+};
+
+// ============================================================================
+// Error Recovery
+// ============================================================================
+// When the parser encounters unexpected tokens, it synchronizes to known
+// recovery points rather than silently advancing. This provides better error
+// recovery and makes debugging easier.
+
+const Sync = struct {
+    const TokenType = Tokenizer.TokenType;
+
+    /// Synchronization tokens for type declaration context
+    const type_decl = [_]TokenType{
+        .class_keyword,
+        .interface_keyword,
+        .enum_keyword,
+        .at_interface_keyword,
+        .rcurly,
+        .eof,
+    };
+
+    /// Synchronization tokens for class member context
+    const class_member = [_]TokenType{
+        .public_keyword,
+        .private_keyword,
+        .protected_keyword,
+        .static_keyword,
+        .final_keyword,
+        .abstract_keyword,
+        .class_keyword,
+        .interface_keyword,
+        .enum_keyword,
+        .rcurly,
+        .eof,
+    };
+
+    /// Synchronization tokens for statement context
+    const statement = [_]TokenType{
+        .semicolon,
+        .rcurly,
+        .if_keyword,
+        .for_keyword,
+        .while_keyword,
+        .do_keyword,
+        .switch_keyword,
+        .return_keyword,
+        .try_keyword,
+        .throw_keyword,
+        .eof,
+    };
+
+    /// Skip tokens until reaching one of the synchronization tokens
+    fn synchronize(p: *Parser, comptime sync_tokens: []const TokenType) void {
+        while (p.peek().type != .eof) {
+            for (sync_tokens) |sync_tok| {
+                if (p.peek().type == sync_tok) return;
+            }
+            p.advance();
+        }
+    }
+
+    /// Skip tokens until reaching a type declaration keyword
+    fn toTypeDecl(p: *Parser) void {
+        synchronize(p, &type_decl);
+    }
+
+    /// Skip tokens until reaching a class member boundary
+    fn toClassMember(p: *Parser) void {
+        synchronize(p, &class_member);
+    }
+
+    /// Skip tokens until reaching a statement boundary
+    fn toStatement(p: *Parser) void {
+        synchronize(p, &statement);
+    }
+};
+
+// ============================================================================
+// Lookahead Predicates
+// ============================================================================
+// These functions scan ahead in the token stream to determine the syntactic
+// category of upcoming tokens without consuming them. They are used to resolve
+// ambiguities in Java's grammar (e.g., cast vs parenthesized expression).
+
+const Lookahead = struct {
+    /// Check if we're at an enhanced for loop: for (Type var : iterable)
+    /// vs traditional for loop: for (init; cond; update)
+    fn isEnhancedForLoop(p: *Parser) bool {
+        // Look ahead to detect enhanced for by searching for a colon at paren depth 0
+        // Need to distinguish from ternary operators (? :) which also have colons
+        // Also need to ignore ? inside generic types like List<?>
+        var offset: usize = 0;
+        var paren_depth: u32 = 0;
+        var angle_depth: u32 = 0; // Track generic type parameters <...>
+        var question_depth: u32 = 0; // Track ternary operators at current paren depth
+        while (offset < MAX_CONTROL_FLOW_LOOKAHEAD) {
+            const tok = p.peekRight(offset);
+            if (tok.type == .eof) break;
+
+            if (tok.type == .lparen) {
+                paren_depth += 1;
+            } else if (tok.type == .rparen) {
+                if (paren_depth == 0) break; // End of for parameter list
+                paren_depth -= 1;
+            } else if (tok.type == .lessthan) {
+                angle_depth += 1;
+            } else if (tok.type == .greaterthan and angle_depth > 0) {
+                angle_depth -= 1;
+            } else if (tok.type == .question and paren_depth == 0 and angle_depth == 0) {
+                question_depth += 1; // Found ? at depth 0 outside generics, expect matching :
+            } else if (tok.type == .colon and paren_depth == 0) {
+                if (question_depth > 0) {
+                    question_depth -= 1; // This : matches a ?, part of ternary
+                } else {
+                    return true; // Found colon at depth 0 with no matching ?, this is enhanced for
+                }
+            } else if (tok.type == .semicolon and paren_depth == 0) {
+                return false; // Found semicolon at depth 0, this is traditional for
+            }
+
+            offset += 1;
+        }
+
+        return false; // Default to traditional for
+    }
+
+    /// Check if tokens ahead look like a type declaration (variable declaration)
+    /// Handles: Type id, Type<> id, Type.Type<> id, Type[] id, etc.
+    fn isTypeDeclaration(p: *Parser) bool {
+        if (!p.peek().isTypeOrIdentifier()) {
+            return false;
+        }
+
+        var offset: usize = 1;
+
+        // Skip past qualified names (java.util.List)
+        while (offset < MAX_SIMPLE_TYPE_LOOKAHEAD) {
+            const tok = p.peekRight(offset);
+            if (tok.type == .dot) {
+                offset += 1;
+                if (offset < MAX_SIMPLE_TYPE_LOOKAHEAD and p.peekRight(offset).isTypeOrIdentifier()) {
+                    offset += 1;
+                } else {
+                    return false;
+                }
+            } else {
+                break;
+            }
+        }
+
+        // Now check what comes next: < (generic), [ (array), or identifier (variable name)
+        if (offset < MAX_SIMPLE_TYPE_LOOKAHEAD) {
+            const tok = p.peekRight(offset);
+
+            // Handle generics: Type<...>
+            if (tok.type == .lessthan) {
+                return true; // Generic type with variable declaration
+            }
+
+            // Handle arrays: Type[] or Type[][] etc.
+            if (tok.type == .lbracket) {
+                // Skip past array brackets
+                var arr_offset = offset;
+                while (arr_offset < MAX_SIMPLE_TYPE_LOOKAHEAD and p.peekRight(arr_offset).type == .lbracket) {
+                    arr_offset += 1;
+                    if (arr_offset < MAX_SIMPLE_TYPE_LOOKAHEAD and p.peekRight(arr_offset).type == .rbracket) {
+                        arr_offset += 1;
+                    } else {
+                        return false; // Malformed array
+                    }
+                }
+                // Check for identifier after the brackets
+                if (arr_offset < MAX_SIMPLE_TYPE_LOOKAHEAD and p.peekRight(arr_offset).isTypeOrIdentifier()) {
+                    return true;
+                }
+                return false;
+            }
+
+            // Direct identifier after type (no generics or arrays)
+            if (tok.isTypeOrIdentifier()) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// Check if < is starting generic type parameters followed by [] or :: (method reference context)
+    /// vs being a comparison operator
+    fn isGenericTypeInMethodRef(p: *Parser) bool {
+        // Skip past generic parameters
+        var offset = GenericScanner.skipGenerics(p, 1, MAX_GENERIC_LOOKAHEAD) orelse return false;
+
+        // After the generic parameters, skip any array brackets []
+        while (offset < MAX_GENERIC_LOOKAHEAD) {
+            const tok = p.peekRight(offset);
+            if (tok.type == .lbracket) {
+                if (p.peekRight(offset + 1).type == .rbracket) {
+                    offset += 2; // Skip []
+                } else {
+                    return false; // [ without immediate ] is array access
+                }
+            } else {
+                break;
+            }
+        }
+
+        // Check if we see :: (method reference)
+        return p.peekRight(offset).type == .doublecolon;
+    }
+
+    /// Check if we're at a lambda expression: (params) -> body or identifier -> body
+    fn isLambda(p: *Parser) bool {
+        if (p.peek().type == .identifier and p.peekRight(1).type == .arrow) {
+            return true;
+        }
+
+        if (p.peek().type != .lparen) return false;
+
+        var offset: usize = 1;
+        var paren_depth: u32 = 1;
+
+        while (offset < MAX_GENERIC_LOOKAHEAD and paren_depth > 0) {
+            const tok = p.peekRight(offset);
+            if (tok.type == .eof) return false;
+            if (tok.type == .lparen) paren_depth += 1;
+            if (tok.type == .rparen) paren_depth -= 1;
+            offset += 1;
+        }
+
+        return p.peekRight(offset).type == .arrow;
+    }
+
+    /// Check if ( starts a cast expression or a parenthesized expression
+    fn isCast(p: *Parser) bool {
+        // Look for pattern: (Type) followed by expression start
+        // A cast looks like: (int), (String), (List<String>), etc.
+        var offset: usize = 1; // Skip (
+
+        const first_tok = p.peekRight(offset);
+
+        // Must start with a type keyword or identifier
+        if (!first_tok.isTypeOrIdentifier()) {
+            // Check for primitive type keywords
+            const first_type = first_tok.type;
+            switch (first_type) {
+                .int_keyword, .long_keyword, .float_keyword, .double_keyword, .boolean_keyword, .byte_keyword, .char_keyword, .short_keyword => {},
+                else => return false,
+            }
+        }
+        offset += 1;
+
+        // Skip qualified names and generics
+        while (offset < MAX_CAST_LOOKAHEAD) {
+            const tok = p.peekRight(offset);
+            if (tok.type == .dot) {
+                offset += 1;
+                if (p.peekRight(offset).type == .identifier) {
+                    offset += 1;
+                } else {
+                    return false;
+                }
+            } else if (tok.type == .lessthan) {
+                // Skip generic parameters using helper
+                offset = GenericScanner.skipGenerics(p, offset + 1, MAX_CONTROL_FLOW_LOOKAHEAD) orelse return false;
+            } else if (tok.type == .lbracket) {
+                // Array type
+                offset += 1;
+                if (p.peekRight(offset).type == .rbracket) {
+                    offset += 1;
+                } else {
+                    return false;
+                }
+            } else {
+                break;
+            }
+        }
+
+        // Must end with )
+        if (p.peekRight(offset).type != .rparen) return false;
+
+        // After ) must be an expression start (identifier, literal, (, new, this, etc.)
+        const after_tok = p.peekRight(offset + 1);
+        return switch (after_tok.type) {
+            .identifier, .number, .number_long, .number_double, .number_float, .string_literal, .char_literal, .bool_literal_true, .bool_literal_false, .null_literal, .this_keyword, .super_keyword, .new_keyword, .lparen, .bang, .tilde, .plusplus, .minusminus, .plus, .minus => true,
+            else => false,
+        };
+    }
+
+    /// Check if the new expression is creating an array (new Type[...])
+    fn isArrayCreation(p: *Parser) bool {
+        var offset: usize = 0;
+
+        // Skip the type name
+        const first_tok = p.peekRight(offset);
+        if (first_tok.isTypeOrIdentifier() or isTypeKeywordToken(first_tok.type)) {
+            offset += 1;
+        } else {
+            return false;
+        }
+
+        // Skip qualified names and generics
+        while (offset < MAX_CONTROL_FLOW_LOOKAHEAD) {
+            const tok = p.peekRight(offset);
+            if (tok.type == .dot) {
+                offset += 1;
+                if (p.peekRight(offset).type == .identifier) {
+                    offset += 1;
+                } else {
+                    break;
+                }
+            } else if (tok.type == .lessthan) {
+                // Skip generic parameters using helper
+                offset = GenericScanner.skipGenerics(p, offset + 1, MAX_GENERIC_LOOKAHEAD) orelse return false;
+            } else {
+                break;
+            }
+        }
+
+        // Check if next token is [ (array creation)
+        return p.peekRight(offset).type == .lbracket;
+    }
+};
+
+// ============================================================================
+// Contextual Keywords (JLS §3.9)
+// ============================================================================
+// These identifiers have special meaning in certain contexts but can be used
+// as regular identifiers elsewhere.
+
 /// Check if current token is the contextual keyword "record"
 fn isRecordKeyword(p: *Parser) bool {
     const tok = p.peek();
@@ -30,6 +435,12 @@ fn isYieldKeyword(p: *Parser) bool {
     return std.mem.eql(u8, name, "yield");
 }
 
+// ============================================================================
+// Top-Level Parsing (JLS §7 - Packages and Modules)
+// ============================================================================
+
+/// JLS §7.3 - Compilation Units
+/// CompilationUnit: [PackageDeclaration] {ImportDeclaration} {TypeDeclaration}
 pub fn parseFile(p: *Parser) void {
     // Package declaration (optional)
     parsePackageDecl(p);
@@ -40,11 +451,13 @@ pub fn parseFile(p: *Parser) void {
     }
 
     // Type declarations (classes, interfaces, enums)
-    while (p.peek().type != .eof) {
+    while (p.peek().type != .eof and p.peek().type != .rcurly) {
         parseTypeDeclaration(p);
     }
 }
 
+/// JLS §7.4.1 - Named Package Declarations
+/// PackageDeclaration: {PackageModifier} package Identifier {. Identifier} ;
 fn parsePackageDecl(p: *Parser) void {
     if (p.consumeToken(.package_keyword)) |pkg_tok| {
         const pkg_node = p.openParent(.PackageDecl, pkg_tok.str, @intCast(pkg_tok.offset));
@@ -56,6 +469,9 @@ fn parsePackageDecl(p: *Parser) void {
     }
 }
 
+/// JLS §7.5 - Import Declarations
+/// ImportDeclaration: SingleTypeImportDeclaration | TypeImportOnDemandDeclaration
+///                  | SingleStaticImportDeclaration | StaticImportOnDemandDeclaration
 fn parseImportDecl(p: *Parser) void {
     if (!p.matchToken(.import_keyword)) return;
 
@@ -73,6 +489,8 @@ fn parseImportDecl(p: *Parser) void {
     p.expectToken(.semicolon);
 }
 
+/// JLS §9.7 - Annotations
+/// Annotation: NormalAnnotation | MarkerAnnotation | SingleElementAnnotation
 fn parseAnnotation(p: *Parser) void {
     p.expectToken(.at);
     const annotation_tok = p.consumeToken(.identifier) orelse return;
@@ -237,6 +655,12 @@ fn parseAnnotationValue(p: *Parser) void {
     }
 }
 
+// ============================================================================
+// Type Declarations (JLS §8, §9)
+// ============================================================================
+
+/// JLS §7.6 - Top Level Type Declarations
+/// TypeDeclaration: ClassDeclaration | InterfaceDeclaration | ;
 fn parseTypeDeclaration(p: *Parser) void {
     const mods = collectModifiers(p);
 
@@ -252,13 +676,21 @@ fn parseTypeDeclaration(p: *Parser) void {
             if (isRecordKeyword(p)) {
                 parseRecordDeclaration(p, mods);
             } else {
-                p.advance();
+                // Unknown identifier in type declaration context - synchronize
+                Sync.toTypeDecl(p);
             }
         },
-        else => p.advance(),
+        else => {
+            // Unexpected token in type declaration context - synchronize
+            Sync.toTypeDecl(p);
+        },
     }
 }
 
+/// JLS §8.1 - Class Declarations
+/// ClassDeclaration: NormalClassDeclaration | EnumDeclaration | RecordDeclaration
+/// NormalClassDeclaration: {ClassModifier} class TypeIdentifier [TypeParameters]
+///                         [ClassExtends] [ClassImplements] [ClassPermits] ClassBody
 fn parseClassDeclaration(p: *Parser, mods: Modifiers) void {
     p.expectToken(.class_keyword);
 
@@ -348,6 +780,9 @@ fn parseClassBody(p: *Parser) void {
     p.expectToken(.rcurly);
 }
 
+/// JLS §8.1.6 - Class Body and Member Declarations
+/// ClassMemberDeclaration: FieldDeclaration | MethodDeclaration | ClassDeclaration
+///                       | InterfaceDeclaration | ;
 fn parseClassMember(p: *Parser) void {
     // Handle empty declarations (bare semicolons)
     if (p.matchToken(.semicolon)) {
@@ -658,6 +1093,12 @@ fn parseParameterList(p: *Parser) void {
     p.expectToken(.rparen);
 }
 
+// ============================================================================
+// Blocks and Statements (JLS §14)
+// ============================================================================
+
+/// JLS §14.2 - Blocks
+/// Block: { [BlockStatements] }
 fn parseBlock(p: *Parser) void {
     const block_tok = p.consumeToken(.lcurly) orelse return;
     const block_node = p.openParent(.Block, block_tok.str, @intCast(block_tok.offset));
@@ -670,6 +1111,8 @@ fn parseBlock(p: *Parser) void {
     p.closeParent(block_node, p.last());
 }
 
+/// JLS §14.5 - Statements
+/// Statement: Block | EmptyStatement | ExpressionStatement | IfStatement | ...
 fn parseStatement(p: *Parser) void {
     // Parse annotations first
     while (p.matchToken(.at)) {
@@ -775,46 +1218,6 @@ fn parseIfStatement(p: *Parser) void {
     p.closeParent(if_node, p.last());
 }
 
-fn isEnhancedForLoop(p: *Parser) bool {
-    // Look ahead to detect enhanced for by searching for a colon at paren depth 0
-    // Limited to 30 tokens ahead to avoid fuel exhaustion
-    // Need to distinguish from ternary operators (? :) which also have colons
-    // Also need to ignore ? inside generic types like List<?>
-    var offset: usize = 0;
-    var paren_depth: u32 = 0;
-    var angle_depth: u32 = 0; // Track generic type parameters <...>
-    var question_depth: u32 = 0; // Track ternary operators at current paren depth
-    while (offset < 30) {
-        const tok = p.peekRight(offset);
-        if (tok.type == .eof) break;
-
-        if (tok.type == .lparen) {
-            paren_depth += 1;
-        } else if (tok.type == .rparen) {
-            if (paren_depth == 0) break; // End of for parameter list
-            paren_depth -= 1;
-        } else if (tok.type == .lessthan) {
-            angle_depth += 1;
-        } else if (tok.type == .greaterthan and angle_depth > 0) {
-            angle_depth -= 1;
-        } else if (tok.type == .question and paren_depth == 0 and angle_depth == 0) {
-            question_depth += 1; // Found ? at depth 0 outside generics, expect matching :
-        } else if (tok.type == .colon and paren_depth == 0) {
-            if (question_depth > 0) {
-                question_depth -= 1; // This : matches a ?, part of ternary
-            } else {
-                return true; // Found colon at depth 0 with no matching ?, this is enhanced for
-            }
-        } else if (tok.type == .semicolon and paren_depth == 0) {
-            return false; // Found semicolon at depth 0, this is traditional for
-        }
-
-        offset += 1;
-    }
-
-    return false; // Default to traditional for
-}
-
 fn parseForStatement(p: *Parser) void {
     const for_tok = p.consumeToken(.for_keyword).?;
     p.expectToken(.lparen);
@@ -823,7 +1226,7 @@ fn parseForStatement(p: *Parser) void {
     // Enhanced for has: Type Identifier : Expression
     // Traditional for has: (init); (cond); (update)
 
-    const is_enhanced_for = isEnhancedForLoop(p);
+    const is_enhanced_for = Lookahead.isEnhancedForLoop(p);
 
     if (is_enhanced_for) {
         parseEnhancedForStatement(p, for_tok);
@@ -890,38 +1293,14 @@ fn parseInitializer(p: *Parser) void {
 
         // Skip over generic type parameters <...> if present
         if (p.peekRight(lookahead).type == .lessthan) {
-            lookahead += 1;
-            var depth: u32 = 1;
-            while (depth > 0 and lookahead < 50) {
-                const tok_type = p.peekRight(lookahead).type;
-                if (tok_type == .lessthan) {
-                    depth += 1;
-                } else if (tok_type == .greaterthan) {
-                    depth -= 1;
-                } else if (tok_type == .rshift) {
-                    if (depth >= 2) {
-                        depth -= 2;
-                    } else {
-                        break; // Shift operator, not generic closing
-                    }
-                } else if (tok_type == .urshift) {
-                    if (depth >= 3) {
-                        depth -= 3;
-                    } else {
-                        break; // Shift operator, not generic closing
-                    }
-                } else if (tok_type == .eof or tok_type == .semicolon) {
-                    break;
-                }
-                lookahead += 1;
-            }
+            lookahead = GenericScanner.skipGenerics(p, lookahead + 1, MAX_GENERIC_LOOKAHEAD) orelse lookahead;
         }
 
         const next_tok = p.peekRight(lookahead);
         // Check: type identifier, or type [] identifier, or type [] [] identifier, etc.
         if (next_tok.type == .lbracket) {
             // Look further ahead for an identifier after the brackets
-            while (lookahead < 60 and p.peekRight(lookahead).type == .lbracket) {
+            while (lookahead < MAX_DECLARATION_LOOKAHEAD and p.peekRight(lookahead).type == .lbracket) {
                 lookahead += 1; // skip [
                 if (p.peekRight(lookahead).type != .rbracket) break;
                 lookahead += 1; // skip ]
@@ -1153,72 +1532,11 @@ fn parseSynchronizedStatement(p: *Parser) void {
     p.closeParent(sync_node, p.last());
 }
 
-fn looksLikeTypeDeclaration(p: *Parser) bool {
-    // Check if tokens ahead look like a type declaration
-    // Handles: Type id, Type<> id, Type.Type<> id, Type[] id, etc.
-    if (!p.peek().isTypeOrIdentifier()) {
-        return false;
-    }
-
-    var offset: usize = 1;
-
-    // Skip past qualified names (java.util.List)
-    while (offset < 10) {
-        const tok = p.peekRight(offset);
-        if (tok.type == .dot) {
-            offset += 1;
-            if (offset < 10 and p.peekRight(offset).isTypeOrIdentifier()) {
-                offset += 1;
-            } else {
-                return false;
-            }
-        } else {
-            break;
-        }
-    }
-
-    // Now check what comes next: < (generic), [ (array), or identifier (variable name)
-    if (offset < 10) {
-        const tok = p.peekRight(offset);
-
-        // Handle generics: Type<...>
-        if (tok.type == .lessthan) {
-            return true; // Generic type with variable declaration
-        }
-
-        // Handle arrays: Type[] or Type[][] etc.
-        if (tok.type == .lbracket) {
-            // Skip past array brackets
-            var arr_offset = offset;
-            while (arr_offset < 10 and p.peekRight(arr_offset).type == .lbracket) {
-                arr_offset += 1;
-                if (arr_offset < 10 and p.peekRight(arr_offset).type == .rbracket) {
-                    arr_offset += 1;
-                } else {
-                    return false; // Malformed array
-                }
-            }
-            // Check for identifier after the brackets
-            if (arr_offset < 10 and p.peekRight(arr_offset).isTypeOrIdentifier()) {
-                return true;
-            }
-            return false;
-        }
-
-        // Direct identifier after type (no generics or arrays)
-        if (tok.isTypeOrIdentifier()) {
-            return true;
-        }
-    }
-
-    return false;
-}
-
 fn parseAssignment(p: *Parser) void {
     // Check if this looks like a local variable declaration
     // (type followed by identifier, but NOT a function call like foo())
     // Also check for generics: Type<...> identifier
-    if (looksLikeTypeDeclaration(p)) {
+    if (Lookahead.isTypeDeclaration(p)) {
 
         // Open Statement node for the entire variable declaration
         const expr_node = p.openParent(.Statement, .empty, @intCast(p.peek().offset));
@@ -1641,6 +1959,10 @@ fn parseType(p: *Parser) void {
     }
 }
 
+/// JLS §9.1 - Interface Declarations
+/// InterfaceDeclaration: NormalInterfaceDeclaration | AnnotationInterfaceDeclaration
+/// NormalInterfaceDeclaration: {InterfaceModifier} interface TypeIdentifier
+///                             [TypeParameters] [InterfaceExtends] [InterfacePermits] InterfaceBody
 fn parseInterfaceDeclaration(p: *Parser, mods: Modifiers) void {
     p.expectToken(.interface_keyword);
 
@@ -1679,6 +2001,9 @@ fn parseInterfaceDeclaration(p: *Parser, mods: Modifiers) void {
     p.closeParent(iface_node, p.last());
 }
 
+/// JLS §9.6 - Annotation Interface Declarations
+/// AnnotationInterfaceDeclaration: {InterfaceModifier} @ interface TypeIdentifier
+///                                 AnnotationInterfaceBody
 fn parseAnnotationDeclaration(p: *Parser, mods: Modifiers) void {
     p.expectToken(.at_interface_keyword);
 
@@ -1740,6 +2065,8 @@ fn parseAnnotationDeclaration(p: *Parser, mods: Modifiers) void {
     p.closeParent(annot_node, p.last());
 }
 
+/// JLS §8.9 - Enum Classes
+/// EnumDeclaration: {ClassModifier} enum TypeIdentifier [ClassImplements] EnumBody
 fn parseEnumDeclaration(p: *Parser, mods: Modifiers) void {
     p.expectToken(.enum_keyword);
 
@@ -1803,6 +2130,9 @@ fn parseEnumDeclaration(p: *Parser, mods: Modifiers) void {
     p.closeParent(enum_node, p.last());
 }
 
+/// JLS §8.10 - Record Classes
+/// RecordDeclaration: {ClassModifier} record TypeIdentifier [TypeParameters]
+///                    RecordHeader [ClassImplements] RecordBody
 fn parseRecordDeclaration(p: *Parser, mods: Modifiers) void {
     // Consume contextual keyword "record"
     _ = p.consumeToken(.identifier);
@@ -1880,91 +2210,83 @@ const Modifiers = packed struct {
     is_sealed: bool = false,
     is_non_sealed: bool = false,
 
-    fn getClassTag(p: Modifiers) Ast.Tag {
-        if (p.is_public) {
-            return if (p.is_abstract) .PublicAbstractClassDecl else .PublicClassDecl;
-        } else if (p.is_private) {
-            return if (p.is_abstract) .PrivateAbstractClassDecl else .PrivateClassDecl;
-        } else if (p.is_protected) {
-            return if (p.is_abstract) .ProtectedAbstractClassDecl else .ProtectedClassDecl;
-        } else {
-            return if (p.is_abstract) .DefaultAbstractClassDecl else .DefaultClassDecl;
-        }
+    const Visibility = enum(u2) { default = 0, public = 1, private = 2, protected = 3 };
+
+    fn getVisibility(self: Modifiers) Visibility {
+        if (self.is_public) return .public;
+        if (self.is_private) return .private;
+        if (self.is_protected) return .protected;
+        return .default;
     }
 
-    fn getInterfaceTag(p: Modifiers) Ast.Tag {
-        if (p.is_public) {
-            return if (p.is_abstract) .PublicAbstractInterfaceDecl else .PublicInterfaceDecl;
-        } else if (p.is_private) {
-            return if (p.is_abstract) .PrivateAbstractInterfaceDecl else .PrivateInterfaceDecl;
-        } else if (p.is_protected) {
-            return if (p.is_abstract) .ProtectedAbstractInterfaceDecl else .ProtectedInterfaceDecl;
-        } else {
-            return if (p.is_abstract) .DefaultAbstractInterfaceDecl else .DefaultInterfaceDecl;
-        }
+    // Tag lookup tables: [visibility][modifier_variant]
+    // Class/Interface: [visibility][is_abstract]
+    const class_tags = [4][2]Ast.Tag{
+        .{ .DefaultClassDecl, .DefaultAbstractClassDecl },
+        .{ .PublicClassDecl, .PublicAbstractClassDecl },
+        .{ .PrivateClassDecl, .PrivateAbstractClassDecl },
+        .{ .ProtectedClassDecl, .ProtectedAbstractClassDecl },
+    };
+
+    const interface_tags = [4][2]Ast.Tag{
+        .{ .DefaultInterfaceDecl, .DefaultAbstractInterfaceDecl },
+        .{ .PublicInterfaceDecl, .PublicAbstractInterfaceDecl },
+        .{ .PrivateInterfaceDecl, .PrivateAbstractInterfaceDecl },
+        .{ .ProtectedInterfaceDecl, .ProtectedAbstractInterfaceDecl },
+    };
+
+    // Enum/Annotation/Record: [visibility] (no abstract variant)
+    const enum_tags = [4]Ast.Tag{ .DefaultEnumDecl, .PublicEnumDecl, .PrivateEnumDecl, .ProtectedEnumDecl };
+    const annotation_tags = [4]Ast.Tag{ .DefaultAnnotationDecl, .PublicAnnotationDecl, .PrivateAnnotationDecl, .ProtectedAnnotationDecl };
+    const record_tags = [4]Ast.Tag{ .DefaultRecordDecl, .PublicRecordDecl, .PrivateRecordDecl, .ProtectedRecordDecl };
+
+    // Method/Field: [visibility][variant] where variant is 0=normal, 1=static, 2=abstract
+    const method_tags = [4][3]Ast.Tag{
+        .{ .DefaultMethodDecl, .DefaultStaticMethodDecl, .DefaultAbstractMethodDecl },
+        .{ .PublicMethodDecl, .PublicStaticMethodDecl, .PublicAbstractMethodDecl },
+        .{ .PrivateMethodDecl, .PrivateStaticMethodDecl, .PrivateAbstractMethodDecl },
+        .{ .ProtectedMethodDecl, .ProtectedStaticMethodDecl, .ProtectedAbstractMethodDecl },
+    };
+
+    const field_tags = [4][3]Ast.Tag{
+        .{ .DefaultFieldDecl, .DefaultStaticFieldDecl, .DefaultAbstractFieldDecl },
+        .{ .PublicFieldDecl, .PublicStaticFieldDecl, .PublicAbstractFieldDecl },
+        .{ .PrivateFieldDecl, .PrivateStaticFieldDecl, .PrivateAbstractFieldDecl },
+        .{ .ProtectedFieldDecl, .ProtectedStaticFieldDecl, .ProtectedAbstractFieldDecl },
+    };
+
+    fn getClassTag(self: Modifiers) Ast.Tag {
+        return class_tags[@intFromEnum(self.getVisibility())][@intFromBool(self.is_abstract)];
     }
 
-    fn getEnumTag(p: Modifiers) Ast.Tag {
-        if (p.is_public) {
-            return .PublicEnumDecl;
-        } else if (p.is_private) {
-            return .PrivateEnumDecl;
-        } else if (p.is_protected) {
-            return .ProtectedEnumDecl;
-        } else {
-            return .DefaultEnumDecl;
-        }
+    fn getInterfaceTag(self: Modifiers) Ast.Tag {
+        return interface_tags[@intFromEnum(self.getVisibility())][@intFromBool(self.is_abstract)];
     }
 
-    fn getAnnotationTag(p: Modifiers) Ast.Tag {
-        if (p.is_public) {
-            return .PublicAnnotationDecl;
-        } else if (p.is_private) {
-            return .PrivateAnnotationDecl;
-        } else if (p.is_protected) {
-            return .ProtectedAnnotationDecl;
-        } else {
-            return .DefaultAnnotationDecl;
-        }
+    fn getEnumTag(self: Modifiers) Ast.Tag {
+        return enum_tags[@intFromEnum(self.getVisibility())];
     }
 
-    fn getRecordTag(p: Modifiers) Ast.Tag {
-        if (p.is_public) {
-            return .PublicRecordDecl;
-        } else if (p.is_private) {
-            return .PrivateRecordDecl;
-        } else if (p.is_protected) {
-            return .ProtectedRecordDecl;
-        } else {
-            return .DefaultRecordDecl;
-        }
+    fn getAnnotationTag(self: Modifiers) Ast.Tag {
+        return annotation_tags[@intFromEnum(self.getVisibility())];
     }
 
-    fn getMethodTag(p: Modifiers) Ast.Tag {
-        if (p.is_default) {
-            // Java interface default method
-            return if (p.is_public) .PublicInterfaceDefaultMethodDecl else .InterfaceDefaultMethodDecl;
-        } else if (p.is_public) {
-            return if (p.is_static) .PublicStaticMethodDecl else if (p.is_abstract) .PublicAbstractMethodDecl else .PublicMethodDecl;
-        } else if (p.is_private) {
-            return if (p.is_static) .PrivateStaticMethodDecl else if (p.is_abstract) .PrivateAbstractMethodDecl else .PrivateMethodDecl;
-        } else if (p.is_protected) {
-            return if (p.is_static) .ProtectedStaticMethodDecl else if (p.is_abstract) .ProtectedAbstractMethodDecl else .ProtectedMethodDecl;
-        } else {
-            return if (p.is_static) .DefaultStaticMethodDecl else if (p.is_abstract) .DefaultAbstractMethodDecl else .DefaultMethodDecl;
-        }
+    fn getRecordTag(self: Modifiers) Ast.Tag {
+        return record_tags[@intFromEnum(self.getVisibility())];
     }
 
-    fn getFieldTag(p: Modifiers) Ast.Tag {
-        if (p.is_public) {
-            return if (p.is_static) .PublicStaticFieldDecl else if (p.is_abstract) .PublicAbstractFieldDecl else .PublicFieldDecl;
-        } else if (p.is_private) {
-            return if (p.is_static) .PrivateStaticFieldDecl else if (p.is_abstract) .PrivateAbstractFieldDecl else .PrivateFieldDecl;
-        } else if (p.is_protected) {
-            return if (p.is_static) .ProtectedStaticFieldDecl else if (p.is_abstract) .ProtectedAbstractFieldDecl else .ProtectedFieldDecl;
-        } else {
-            return if (p.is_static) .DefaultStaticFieldDecl else if (p.is_abstract) .DefaultAbstractFieldDecl else .DefaultFieldDecl;
+    fn getMethodTag(self: Modifiers) Ast.Tag {
+        // Special case: Java interface default methods
+        if (self.is_default) {
+            return if (self.is_public) .PublicInterfaceDefaultMethodDecl else .InterfaceDefaultMethodDecl;
         }
+        const variant: usize = if (self.is_static) 1 else if (self.is_abstract) 2 else 0;
+        return method_tags[@intFromEnum(self.getVisibility())][variant];
+    }
+
+    fn getFieldTag(self: Modifiers) Ast.Tag {
+        const variant: usize = if (self.is_static) 1 else if (self.is_abstract) 2 else 0;
+        return field_tags[@intFromEnum(self.getVisibility())][variant];
     }
 };
 
@@ -2015,64 +2337,13 @@ fn skipTypeParameters(p: *Parser) void {
         const tok_type = p.peek().type;
         if (tok_type == .lessthan) {
             depth += 1;
-        } else if (tok_type == .greaterthan) {
-            depth -= 1;
-        } else if (tok_type == .rshift) {
-            // >> in generics context means two closing >
-            if (depth >= 2) {
-                depth -= 2;
-            } else {
-                break; // Shift operator, not generic closing
-            }
-        } else if (tok_type == .urshift) {
-            // >>> in generics context means three closing >
-            if (depth >= 3) {
-                depth -= 3;
-            } else {
-                break; // Shift operator, not generic closing
-            }
+        } else if (GenericScanner.handleClosingToken(tok_type, depth)) |new_depth| {
+            depth = new_depth;
+        } else if (tok_type == .rshift or tok_type == .urshift) {
+            break; // Shift operator, not generic closing
         }
         p.advance();
     }
-}
-
-/// Check if < is starting generic type parameters followed by [] or :: (method reference context)
-/// vs being a comparison operator
-fn looksLikeGenericTypeInMethodRef(p: *Parser) bool {
-    // Look ahead to find matching > and check what follows
-    var offset: usize = 1; // Start after <
-    var depth: u32 = 1;
-
-    while (depth > 0 and offset < 50) {
-        const tok = p.peekRight(offset);
-        if (tok.type == .eof) return false;
-        if (tok.type == .lessthan) depth += 1;
-        if (tok.type == .greaterthan) depth -= 1;
-        if (tok.type == .rshift and depth >= 2) depth -= 2;
-        if (tok.type == .urshift and depth >= 3) depth -= 3;
-        offset += 1;
-    }
-
-    if (depth != 0) return false;
-
-    // After the generic parameters, check what follows
-    // Skip any array brackets []
-    while (offset < 50) {
-        const tok = p.peekRight(offset);
-        if (tok.type == .lbracket) {
-            if (p.peekRight(offset + 1).type == .rbracket) {
-                offset += 2; // Skip []
-            } else {
-                return false; // [ without immediate ] is array access
-            }
-        } else {
-            break;
-        }
-    }
-
-    // Check if we see :: (method reference)
-    const tok = p.peekRight(offset);
-    return tok.type == .doublecolon;
 }
 
 fn isTypeKeyword(p: *Parser) bool {
@@ -2230,11 +2501,16 @@ fn parseQualifiedNameWithGenerics(p: *Parser) void {
     }
 }
 
-// ============================================================
-// Expression Parsing
-// ============================================================
+// ============================================================================
+// Expressions (JLS §15)
+// ============================================================================
+// NOTE: This parser produces a flat AST where binary operators are siblings
+// rather than forming a tree. Operator precedence must be resolved downstream
+// by consumers of the AST, not during parsing.
 
-/// Main expression parser entry point
+/// JLS §15.1 - Evaluation, Denotation, and Result
+/// Expression: AssignmentExpression | LambdaExpression
+/// This is the main entry point for expression parsing.
 pub fn parseExpression(p: *Parser) void {
     // Parse primary with optional prefix operators
     parseUnaryExpr(p);
@@ -2311,9 +2587,9 @@ fn parseUnaryExpr(p: *Parser) void {
         .lparen => {
             // Could be lambda, cast (Type)expr, or parenthesized expression
             // Check in order: lambda, cast, parenthesized
-            if (looksLikeLambda(p)) {
+            if (Lookahead.isLambda(p)) {
                 parseLambdaExpression(p);
-            } else if (looksLikeCast(p)) {
+            } else if (Lookahead.isCast(p)) {
                 // Cast expression - get the type name for the CastExpression node
                 p.advance(); // consume (
                 // Get the type name for the cast expression text
@@ -2322,7 +2598,7 @@ fn parseUnaryExpr(p: *Parser) void {
                 // For primitive types, the type keyword itself is the name
                 // For reference types, we need to find the final identifier
                 var offset: usize = 0;
-                while (offset < 20) {
+                while (offset < MAX_CAST_LOOKAHEAD) {
                     const next = p.peekRight(offset);
                     if (next.type == .identifier) {
                         type_name = next.str;
@@ -2350,28 +2626,6 @@ fn parseUnaryExpr(p: *Parser) void {
         },
         else => parsePrimaryExpr(p),
     }
-}
-
-/// Check if we're at a lambda expression: (params) -> body or identifier -> body
-fn looksLikeLambda(p: *Parser) bool {
-    if (p.peek().type == .identifier and p.peekRight(1).type == .arrow) {
-        return true;
-    }
-
-    if (p.peek().type != .lparen) return false;
-
-    var offset: usize = 1;
-    var paren_depth: u32 = 1;
-
-    while (offset < 50 and paren_depth > 0) {
-        const tok = p.peekRight(offset);
-        if (tok.type == .eof) return false;
-        if (tok.type == .lparen) paren_depth += 1;
-        if (tok.type == .rparen) paren_depth -= 1;
-        offset += 1;
-    }
-
-    return p.peekRight(offset).type == .arrow;
 }
 
 /// Parse lambda parameter list: () or (x) or (x, y) or (int x, String y)
@@ -2441,85 +2695,6 @@ fn parseLambdaExpression(p: *Parser) void {
     }
 
     p.closeParent(lambda_node, p.last());
-}
-
-/// Check if ( starts a cast expression or a parenthesized expression
-fn looksLikeCast(p: *Parser) bool {
-    // Look for pattern: (Type) followed by expression start
-    // A cast looks like: (int), (String), (List<String>), etc.
-    var offset: usize = 1; // Skip (
-
-    const first_tok = p.peekRight(offset);
-
-    // Must start with a type keyword or identifier
-    if (!first_tok.isTypeOrIdentifier()) {
-        // Check for primitive type keywords
-        const first_type = first_tok.type;
-        switch (first_type) {
-            .int_keyword, .long_keyword, .float_keyword, .double_keyword, .boolean_keyword, .byte_keyword, .char_keyword, .short_keyword => {},
-            else => return false,
-        }
-    }
-    offset += 1;
-
-    // Skip qualified names and generics
-    while (offset < 20) {
-        const tok = p.peekRight(offset);
-        if (tok.type == .dot) {
-            offset += 1;
-            if (p.peekRight(offset).type == .identifier) {
-                offset += 1;
-            } else {
-                return false;
-            }
-        } else if (tok.type == .lessthan) {
-            // Skip generic parameters
-            var depth: u32 = 1;
-            offset += 1;
-            while (depth > 0 and offset < 30) {
-                const inner = p.peekRight(offset);
-                if (inner.type == .lessthan) depth += 1;
-                if (inner.type == .greaterthan) depth -= 1;
-                if (inner.type == .rshift) {
-                    if (depth >= 2) {
-                        depth -= 2;
-                    } else {
-                        break; // Shift operator, not generic closing
-                    }
-                }
-                if (inner.type == .urshift) {
-                    if (depth >= 3) {
-                        depth -= 3;
-                    } else {
-                        break; // Shift operator, not generic closing
-                    }
-                }
-                if (inner.type == .eof) return false;
-                offset += 1;
-            }
-        } else if (tok.type == .lbracket) {
-            // Array type
-            offset += 1;
-            if (p.peekRight(offset).type == .rbracket) {
-                offset += 1;
-            } else {
-                return false;
-            }
-        } else {
-            break;
-        }
-    }
-
-    // Must end with )
-    const close_tok = p.peekRight(offset);
-    if (close_tok.type != .rparen) return false;
-
-    // After ) must be an expression start (identifier, literal, (, new, this, etc.)
-    const after_tok = p.peekRight(offset + 1);
-    return switch (after_tok.type) {
-        .identifier, .number, .number_long, .number_double, .number_float, .string_literal, .char_literal, .bool_literal_true, .bool_literal_false, .null_literal, .this_keyword, .super_keyword, .new_keyword, .lparen, .bang, .tilde, .plusplus, .minusminus, .plus, .minus => true,
-        else => false,
-    };
 }
 
 /// Parse primary expressions (literals, identifiers, this, super, new, parenthesized)
@@ -2705,7 +2880,7 @@ fn parsePostfixExpr(p: *Parser) void {
             .lessthan => {
                 // Check if this looks like generic type parameters followed by :: or []
                 // Look ahead to find matching > and check what follows
-                if (looksLikeGenericTypeInMethodRef(p)) {
+                if (Lookahead.isGenericTypeInMethodRef(p)) {
                     // Skip the generic parameters
                     skipTypeParameters(p);
                     // Continue loop to handle [] or :: that follows
@@ -2724,7 +2899,7 @@ fn parseNewExpr(p: *Parser) void {
     const new_node = p.openParent(.NewExpression, new_tok.str, @intCast(new_tok.offset));
 
     // Check what follows type: ( for constructor, [ for array
-    const is_array_creation = looksLikeArrayCreation(p);
+    const is_array_creation = Lookahead.isArrayCreation(p);
 
     if (is_array_creation) {
         // Array creation: new Type[size] or new Type[] {...}
@@ -2795,62 +2970,6 @@ fn parseNewExpr(p: *Parser) void {
     }
 
     p.closeParent(new_node, p.last());
-}
-
-/// Check if the new expression is creating an array (new Type[...])
-fn looksLikeArrayCreation(p: *Parser) bool {
-    var offset: usize = 0;
-
-    // Skip the type name
-    const first_tok = p.peekRight(offset);
-    if (first_tok.isTypeOrIdentifier() or isTypeKeywordToken(first_tok.type)) {
-        offset += 1;
-    } else {
-        return false;
-    }
-
-    // Skip qualified names and generics
-    while (offset < 30) {
-        const tok = p.peekRight(offset);
-        if (tok.type == .dot) {
-            offset += 1;
-            if (p.peekRight(offset).type == .identifier) {
-                offset += 1;
-            } else {
-                break;
-            }
-        } else if (tok.type == .lessthan) {
-            // Skip generic parameters
-            var depth: u32 = 1;
-            offset += 1;
-            while (depth > 0 and offset < 50) {
-                const inner = p.peekRight(offset);
-                if (inner.type == .lessthan) depth += 1;
-                if (inner.type == .greaterthan) depth -= 1;
-                if (inner.type == .rshift) {
-                    if (depth >= 2) {
-                        depth -= 2;
-                    } else {
-                        break; // Shift operator, not generic closing
-                    }
-                }
-                if (inner.type == .urshift) {
-                    if (depth >= 3) {
-                        depth -= 3;
-                    } else {
-                        break; // Shift operator, not generic closing
-                    }
-                }
-                if (inner.type == .eof) return false;
-                offset += 1;
-            }
-        } else {
-            break;
-        }
-    }
-
-    // Check if next token is [ (array creation)
-    return p.peekRight(offset).type == .lbracket;
 }
 
 fn isTypeKeywordToken(tok_type: Tokenizer.TokenType) bool {

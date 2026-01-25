@@ -1,22 +1,22 @@
-pub fn main(init: std.process.Init) !void {
-    const gpa = init.arena.allocator();
-    //defer init.arena.deinit();
-    //const io = init.io;
-    //var threaded = std.Io.Threaded.init(gpa, .{ .environ = init.minimal.environ });
-    var io_single_threaded = std.Io.Threaded.init_single_threaded; //threaded.io();
+pub fn main() !void {
+    var debug_allocator: std.heap.DebugAllocator(.{
+        .enable_memory_limit = true,
+    }) = .init;
+    debug_allocator.requested_memory_limit = 2_000_000_000;
+    const gpa = debug_allocator.allocator();
+    var io_single_threaded = std.Io.Threaded.init_single_threaded;
     const io = io_single_threaded.io();
-    //var stdoutbuf: [1024]u8 = undefined;
-    //const stdoutw = std.Io.File.stdout().writer(io, &stdoutbuf);
-    const project = "/var/home/mp/parser/openjdk-jdk11/";
-
-    var project_dir = try std.Io.Dir.openDirAbsolute(io, project, .{ .iterate = true });
-    defer project_dir.close(io);
+    const project = "/var/home/mp/parser/elasticsearch";
 
     var string_table = StringTable.init(gpa);
     defer string_table.deinit();
 
+    var project_dir = try std.Io.Dir.openDirAbsolute(io, project, .{ .iterate = true });
+    defer project_dir.close(io);
+
     var walker = try project_dir.walk(gpa);
-    var stats: AstStats = .init;
+    var stats = try AstStats.init(gpa);
+    defer stats.deinit();
     while (walker.next(io) catch |e| std.debug.panic("Error walking {s}\n", .{@errorName(e)})) |entry| {
         if (entry.kind == .file and
             entry.basename.len > 5 and
@@ -24,12 +24,12 @@ pub fn main(init: std.process.Init) !void {
         {
             //std.debug.print("{s} {s}\n", .{ entry.path, entry.basename });
             const source_file_text: [:0]const u8 = @ptrCast(entry.dir.readFileAllocOptions(io, entry.basename, gpa, .unlimited, .@"1", 0) catch |e| std.debug.panic("Could not read file {s} because {s}", .{ entry.path, @errorName(e) }));
+            defer gpa.free(source_file_text);
 
             //const uri = try std.mem.concat(gpa, u8, &.{ "file://", project, "/", entry.path }); //TODO, use fs.join function
             const ast = try Parser.parse(source_file_text, &string_table, gpa, entry.path);
-            stats.add(ast);
+            try stats.add(ast);
             //try ast.print(stdoutw);
-            break;
         }
         //if (entry.kind == .directory) {
         //    const rlpath = try std.fs.path.relative(gpa, project, entry.path);
@@ -37,10 +37,10 @@ pub fn main(init: std.process.Init) !void {
         //    std.debug.print("watching directory {s}\n", .{rlpathz});
         //}
     }
-    std.debug.print("Memory usage {d}mb\n", .{Units.mb(init.arena.queryCapacity())});
+    std.debug.print("Memory usage {d}mb\n", .{Units.mb(debug_allocator.total_requested_bytes)});
     std.debug.print("String table bytes {d}mb\n", .{Units.mb(string_table.string_bytes.capacity * @sizeOf(usize))});
     std.debug.print("String table meta {d}mb\n", .{Units.mb(string_table.string_table.capacity() * @sizeOf(u32))});
-    stats.print();
+    try stats.print(gpa);
 }
 
 pub const AstStats = struct {
@@ -48,17 +48,42 @@ pub const AstStats = struct {
     capacity: u64,
     edges: u64,
     count: u64,
+    tag_counts: std.AutoHashMapUnmanaged(Ast.Tag, u64),
+    allocator: std.mem.Allocator,
 
-    pub const init: AstStats = .{ .node_count = 0, .capacity = 0, .edges = 0, .count = 0 };
+    pub fn init(allocator: std.mem.Allocator) !AstStats {
+        var stats: AstStats = .{
+            .node_count = 0,
+            .capacity = 0,
+            .edges = 0,
+            .count = 0,
+            .tag_counts = .empty,
+            .allocator = allocator,
+        };
 
-    pub fn add(this: *AstStats, ast: Ast) void {
+        for (std.enums.values(Ast.Tag)) |tag| {
+            const entry = try stats.tag_counts.getOrPut(stats.allocator, tag);
+            entry.value_ptr.* = 0;
+        }
+        return stats;
+    }
+
+    pub fn add(this: *AstStats, ast: Ast) !void {
         this.node_count += ast.nodes.len;
         this.capacity += ast.nodes.capacity;
         this.edges += ast.children_lengths.capacity();
         this.count += 1;
+
+        // Count tags
+        const tags = ast.nodes.items(.tag);
+        for (tags) |tag| {
+            const entry = try this.tag_counts.getOrPut(this.allocator, tag);
+            entry.value_ptr.* += 1;
+        }
     }
 
-    pub fn print(stats: AstStats) void {
+    pub fn print(stats: AstStats, gpa: std.mem.Allocator) !void {
+        const TagCount = struct { tag: Ast.Tag, count: u64 };
         std.debug.print("AST nodes {d}\n", .{stats.node_count});
         std.debug.print(
             "AST node bytes {d}mb\n",
@@ -75,6 +100,38 @@ pub const AstStats = struct {
             "edge bytes {d}\n",
             .{stats.edges * (@sizeOf(Ast.NodeIndex) + @sizeOf(u32))},
         );
+
+        // Print tag counts sorted by count
+        std.debug.print("\nTag usage counts:\n", .{});
+
+        var tag_list: std.ArrayList(TagCount) = .empty;
+        defer tag_list.deinit(gpa);
+
+        var iter = stats.tag_counts.iterator();
+        while (iter.next()) |entry| {
+            try tag_list.append(gpa, .{ .tag = entry.key_ptr.*, .count = entry.value_ptr.* });
+        }
+
+        std.mem.sort(
+            TagCount,
+            tag_list.items,
+            {},
+            struct {
+                fn compare(_: void, a: TagCount, b: TagCount) bool {
+                    return a.count > b.count;
+                }
+            }.compare,
+        );
+
+        for (tag_list.items) |item| {
+            if (item.count > 0) {
+                std.debug.print("  {s}: {d}\n", .{ @tagName(item.tag), item.count });
+            }
+        }
+    }
+
+    pub fn deinit(this: *AstStats) void {
+        this.tag_counts.deinit(this.allocator);
     }
 };
 

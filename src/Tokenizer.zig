@@ -24,10 +24,9 @@ const State = enum {
 pub const Token = struct {
     str: StringHandle,
     type: TokenType,
-    offset: usize,
-    length: usize,
+    offset: u32,
 
-    const eof_token: Token = .{ .type = .eof, .str = .{ .x = 0 }, .offset = 0, .length = 0 };
+    const eof_token: Token = .{ .type = .eof, .str = .{ .x = 0 }, .offset = 0 };
 
     pub fn isTypeOrIdentifier(t: *const Token) bool {
         return switch (t.type) {
@@ -92,7 +91,7 @@ pub const TokenList = struct {
 };
 
 pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.Allocator) !TokenList {
-    var i: usize = 0;
+    var i: u32 = 0;
     var tokens: std.ArrayListUnmanaged(Token) = .empty;
     var next_token: Token = undefined;
     tokenize_loop: switch (State.start) {
@@ -100,24 +99,24 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
             //Single char tokens (without quotes)
             '(', ')', '{', '}', '[', ']', ';', ',', '^' => |c| {
                 const str = try string_table.put(text[i .. i + 1]);
-                try tokens.append(gpa, .{ .str = str, .offset = i, .length = 1, .type = Constants.get(&.{c}) orelse std.debug.panic("unknown char {c} {d}", .{ c, c }) });
+                try tokens.append(gpa, .{ .str = str, .offset = i, .type = Constants.get(&.{c}) orelse std.debug.panic("unknown char {c} {d}", .{ c, c }) });
                 i += 1;
                 continue :tokenize_loop .start;
             },
             '.' => {
                 // Check if this is a float literal like .5
                 if (i + 1 < text.len and std.ascii.isDigit(text[i + 1])) {
-                    next_token = .{ .offset = i, .length = undefined, .type = .number, .str = undefined };
+                    next_token = .{ .offset = i, .type = .number, .str = undefined };
                     i += 1;
                     continue :tokenize_loop .numeric_decimal;
                 }
                 const str = try string_table.put(".");
-                try tokens.append(gpa, .{ .str = str, .offset = i, .length = 1, .type = Constants.get(".").? });
+                try tokens.append(gpa, .{ .str = str, .offset = i, .type = Constants.get(".").? });
                 i += 1;
                 continue :tokenize_loop .start;
             },
             ':' => {
-                var token_len: usize = 1;
+                var token_len: u32 = 1;
                 var token_str: []const u8 = undefined;
 
                 // Check for ::
@@ -127,48 +126,48 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 token_str = text[i .. i + token_len];
 
                 const str = try string_table.put(token_str);
-                try tokens.append(gpa, .{ .str = str, .offset = i, .length = token_len - 1, .type = Constants.get(token_str).? });
+                try tokens.append(gpa, .{ .str = str, .offset = i, .type = Constants.get(token_str).? });
                 i += token_len;
                 continue :tokenize_loop .start;
             },
             '?' => {
                 const str = try string_table.put("?");
-                try tokens.append(gpa, .{ .str = str, .offset = i, .length = 0, .type = Constants.get("?") orelse std.debug.panic("unknown char ?", .{}) });
+                try tokens.append(gpa, .{ .str = str, .offset = i, .type = Constants.get("?") orelse std.debug.panic("unknown char ?", .{}) });
                 i += 1;
                 continue :tokenize_loop .start;
             },
             '"' => {
                 // Check for text block (triple quotes)
                 if (i + 2 < text.len and text[i + 1] == '"' and text[i + 2] == '"') {
-                    i += 3;
-                    // Skip to end of line (text block content starts after newline)
-                    while (i < text.len and text[i] != '\n') {
-                        i += 1;
-                    }
-                    if (i < text.len) i += 1; // skip the newline
-                    next_token = .{ .offset = i, .length = undefined, .type = .string_literal, .str = undefined };
-                    continue :tokenize_loop .text_block;
+                i += 3;
+                // Skip to end of line (text block content starts after newline)
+                while (i < text.len and text[i] != '\n') {
+                    i += 1;
                 }
-                next_token = .{ .offset = i + 1, .length = undefined, .type = .doublequote, .str = undefined };
+                if (i < text.len) i += 1; // skip the newline
+                next_token = .{ .offset = i, .type = .string_literal, .str = undefined };
+                continue :tokenize_loop .text_block;
+                }
+                next_token = .{ .offset = i + 1, .type = .doublequote, .str = undefined };
                 i += 1;
                 continue :tokenize_loop .string_double;
             },
             '\'' => {
-                next_token = .{ .offset = i + 1, .length = undefined, .type = .singlequote, .str = undefined };
+                next_token = .{ .offset = i + 1, .type = .singlequote, .str = undefined };
                 i += 1;
                 continue :tokenize_loop .string_single;
             },
             'a'...'z', 'A'...'Z', '_', '$' => {
-                next_token = .{ .offset = i, .length = undefined, .type = .identifier, .str = undefined };
+                next_token = .{ .offset = i, .type = .identifier, .str = undefined };
                 continue :tokenize_loop .identifier;
             },
             '0' => {
-                next_token = .{ .offset = i, .length = undefined, .type = .number, .str = undefined };
+                next_token = .{ .offset = i, .type = .number, .str = undefined };
                 i += 1;
                 continue :tokenize_loop .numeric_zero;
             },
             '1'...'9' => {
-                next_token = .{ .offset = i, .length = undefined, .type = .number, .str = undefined };
+                next_token = .{ .offset = i, .type = .number, .str = undefined };
                 continue :tokenize_loop .numeric;
             },
             ' ', '\t', '\n', '\r', 0x0c => {
@@ -186,13 +185,13 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                         (next_char >= '0' and next_char <= '9') or next_char == '_' or next_char == '$';
                     if (!is_ident_char) {
                         const str = try string_table.put("@interface");
-                        try tokens.append(gpa, .{ .str = str, .offset = i, .length = 10, .type = .at_interface_keyword });
+                        try tokens.append(gpa, .{ .str = str, .offset = i, .type = .at_interface_keyword });
                         i += 10;
                         continue :tokenize_loop .start;
                     }
                 }
                 const str = try string_table.put("@");
-                try tokens.append(gpa, .{ .str = str, .offset = i, .length = 0, .type = .at });
+                try tokens.append(gpa, .{ .str = str, .offset = i, .type = .at });
                 i += 1;
                 continue :tokenize_loop .start;
             },
@@ -223,7 +222,7 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                     }
                 }
 
-                var token_len: usize = 1;
+                var token_len: u32 = 1;
                 var token_str: []const u8 = undefined;
 
                 // Check for four-character operators first
@@ -290,7 +289,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 next_token.type = Constants.get(token_str).?;
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = token_len - 1;
                 try tokens.append(gpa, next_token);
                 i += token_len;
                 continue :tokenize_loop .start;
@@ -300,7 +298,7 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
             // 0xC0-0xDF: 2-byte, 0xE0-0xEF: 3-byte, 0xF0-0xF7: 4-byte
             0xC0...0xDF, 0xE0...0xEF, 0xF0...0xF7 => {
                 // Treat as start of identifier containing Unicode
-                next_token = .{ .offset = i, .length = undefined, .type = .identifier, .str = undefined };
+                next_token = .{ .offset = i, .type = .identifier, .str = undefined };
                 i += 1;
                 continue :tokenize_loop .identifier_unicode;
             },
@@ -322,7 +320,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                     const token_str = text[next_token.offset..i];
                     const handle = try string_table.put(token_str);
                     next_token.str = handle;
-                    next_token.length = i - next_token.offset;
                     try tokens.append(gpa, next_token);
                     continue :tokenize_loop .start;
                 }
@@ -340,7 +337,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset .. i + 1];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset + 1;
                 try tokens.append(gpa, next_token);
                 i += 1;
                 continue :tokenize_loop .start;
@@ -350,7 +346,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset .. i + 1];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset + 1;
                 try tokens.append(gpa, next_token);
                 i += 1;
                 continue :tokenize_loop .start;
@@ -360,7 +355,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset .. i + 1];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset + 1;
                 try tokens.append(gpa, next_token);
                 i += 1;
                 continue :tokenize_loop .start;
@@ -370,7 +364,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset..i];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset;
                 try tokens.append(gpa, next_token);
                 break :tokenize_loop;
             },
@@ -379,7 +372,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset..i];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset;
                 try tokens.append(gpa, next_token);
                 continue :tokenize_loop .start;
             },
@@ -408,7 +400,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                     const token_str = text[next_token.offset..i];
                     const handle = try string_table.put(token_str);
                     next_token.str = handle;
-                    next_token.length = i - next_token.offset;
                     try tokens.append(gpa, next_token);
                     continue :tokenize_loop .start;
                 }
@@ -418,7 +409,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset .. i + 1];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset + 1;
                 try tokens.append(gpa, next_token);
                 i += 1;
                 continue :tokenize_loop .start;
@@ -428,7 +418,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset .. i + 1];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset + 1;
                 try tokens.append(gpa, next_token);
                 i += 1;
                 continue :tokenize_loop .start;
@@ -438,7 +427,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset .. i + 1];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset + 1;
                 try tokens.append(gpa, next_token);
                 i += 1;
                 continue :tokenize_loop .start;
@@ -448,7 +436,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset..i];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset;
                 try tokens.append(gpa, next_token);
                 break :tokenize_loop;
             },
@@ -457,7 +444,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset..i];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset;
                 try tokens.append(gpa, next_token);
                 continue :tokenize_loop .start;
             },
@@ -480,7 +466,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset .. i + 1];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset + 1;
                 try tokens.append(gpa, next_token);
                 i += 1;
                 continue :tokenize_loop .start;
@@ -490,7 +475,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset..i];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset;
                 try tokens.append(gpa, next_token);
                 break :tokenize_loop;
             },
@@ -499,7 +483,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset..i];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset;
                 try tokens.append(gpa, next_token);
                 continue :tokenize_loop .start;
             },
@@ -519,7 +502,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset..i];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset;
                 try tokens.append(gpa, next_token);
                 continue :tokenize_loop .start;
             },
@@ -539,7 +521,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset..i];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset;
                 try tokens.append(gpa, next_token);
                 continue :tokenize_loop .start;
             },
@@ -554,7 +535,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset .. i + 1];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset + 1;
                 try tokens.append(gpa, next_token);
                 i += 1;
                 continue :tokenize_loop .start;
@@ -564,7 +544,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset .. i + 1];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset + 1;
                 try tokens.append(gpa, next_token);
                 i += 1;
                 continue :tokenize_loop .start;
@@ -574,7 +553,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset..i];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset;
                 try tokens.append(gpa, next_token);
                 break :tokenize_loop;
             },
@@ -583,7 +561,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset..i];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset;
                 try tokens.append(gpa, next_token);
                 continue :tokenize_loop .start;
             },
@@ -598,7 +575,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset .. i + 1];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset + 1;
                 try tokens.append(gpa, next_token);
                 i += 1;
                 continue :tokenize_loop .start;
@@ -608,7 +584,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset..i];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset;
                 try tokens.append(gpa, next_token);
                 break :tokenize_loop;
             },
@@ -617,7 +592,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset..i];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset;
                 try tokens.append(gpa, next_token);
                 continue :tokenize_loop .start;
             },
@@ -632,7 +606,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset .. i + 1];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset + 1;
                 try tokens.append(gpa, next_token);
                 i += 1;
                 continue :tokenize_loop .start;
@@ -642,7 +615,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset..i];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset;
                 try tokens.append(gpa, next_token);
                 break :tokenize_loop;
             },
@@ -651,7 +623,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset..i];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset;
                 try tokens.append(gpa, next_token);
                 continue :tokenize_loop .start;
             },
@@ -673,7 +644,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset .. i + 1];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset + 1;
                 try tokens.append(gpa, next_token);
                 i += 1;
                 continue :tokenize_loop .start;
@@ -683,7 +653,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset .. i + 1];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset + 1;
                 try tokens.append(gpa, next_token);
                 i += 1;
                 continue :tokenize_loop .start;
@@ -693,7 +662,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset..i];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset;
                 try tokens.append(gpa, next_token);
                 break :tokenize_loop;
             },
@@ -702,7 +670,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset..i];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset;
                 try tokens.append(gpa, next_token);
                 continue :tokenize_loop .start;
             },
@@ -717,7 +684,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset .. i + 1];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset + 1;
                 try tokens.append(gpa, next_token);
                 i += 1;
                 continue :tokenize_loop .start;
@@ -727,7 +693,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset .. i + 1];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset + 1;
                 try tokens.append(gpa, next_token);
                 i += 1;
                 continue :tokenize_loop .start;
@@ -737,7 +702,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset..i];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset;
                 try tokens.append(gpa, next_token);
                 break :tokenize_loop;
             },
@@ -746,7 +710,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const token_str = text[next_token.offset..i];
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset;
                 try tokens.append(gpa, next_token);
                 continue :tokenize_loop .start;
             },
@@ -766,7 +729,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 next_token.type = Constants.get(token_str) orelse .identifier;
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset;
                 try tokens.append(gpa, next_token);
                 break :tokenize_loop;
             },
@@ -775,7 +737,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 next_token.type = Constants.get(token_str) orelse .identifier;
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset;
                 try tokens.append(gpa, next_token);
                 continue :tokenize_loop .start;
             },
@@ -795,7 +756,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 next_token.type = .identifier;
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset;
                 try tokens.append(gpa, next_token);
                 break :tokenize_loop;
             },
@@ -804,7 +764,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 next_token.type = .identifier;
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
-                next_token.length = i - next_token.offset;
                 try tokens.append(gpa, next_token);
                 continue :tokenize_loop .start;
             },
@@ -815,7 +774,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
                 next_token.type = .string_literal;
-                next_token.length = i - next_token.offset;
                 try tokens.append(gpa, next_token);
                 i += 1;
                 continue :tokenize_loop .start;
@@ -841,7 +799,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 const handle = try string_table.put(token_str);
                 next_token.str = handle;
                 next_token.type = .char_literal;
-                next_token.length = i - next_token.offset;
                 try tokens.append(gpa, next_token);
                 i += 1;
                 continue :tokenize_loop .start;
@@ -893,7 +850,6 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                     const handle = try string_table.put(token_str);
                     next_token.str = handle;
                     next_token.type = .string_literal;
-                    next_token.length = i - next_token.offset;
                     try tokens.append(gpa, next_token);
                     i += 3; // consume exactly 3 quotes
                     continue :tokenize_loop .start;
