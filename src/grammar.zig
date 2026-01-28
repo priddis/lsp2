@@ -882,7 +882,12 @@ fn parseClassDeclaration(p: *Parser, mods: Modifiers) void {
 
 fn parseClassMembers(p: *Parser) void {
     while (!p.matchToken(.rcurly) and p.peek().type != .eof) {
+        const before = p.peek();
         parseClassMember(p);
+        // If no progress was made, skip the problematic token to avoid infinite loop
+        if (p.peek().type == before.type and p.peek().offset == before.offset) {
+            p.advance();
+        }
     }
 }
 
@@ -1774,6 +1779,11 @@ fn parseTypeWithoutArrayDimensions(p: *Parser) void {
     var type_str: ?StringHandle = null;
     var type_offset: u32 = 0;
 
+    // Skip type annotations: new @Anno Type()
+    while (p.matchToken(.at)) {
+        parseAnnotation(p);
+    }
+
     if (isTypeKeyword(p)) {
         const tok = p.peek();
         type_str = tok.str;
@@ -1873,7 +1883,11 @@ fn parseType(p: *Parser) void {
             }
 
             if (p.consumeToken(.identifier)) |_| {
-                // consumed identifier
+                // Handle generics on the inner type: Outer<T>.Inner<U>
+                if (p.matchToken(.lessthan)) {
+                    p.advance();
+                    parseGenericContents(p, .emit_types);
+                }
             } else {
                 break;
             }
