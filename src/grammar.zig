@@ -534,6 +534,60 @@ const Lookahead = struct {
         // Check if next token is [ (array creation)
         return p.peekRight(offset).type == .lbracket;
     }
+
+    /// Check if we're at a variable declaration in try-with-resources
+    /// Pattern: Type identifier = ...
+    fn isVariableDeclaration(p: *Parser) bool {
+        // Must start with a type
+        if (!p.peek().isTypeOrIdentifier()) {
+            return false;
+        }
+
+        var offset: usize = 1;
+
+        // Skip qualified names (java.util.List)
+        while (offset < MAX_SIMPLE_TYPE_LOOKAHEAD) {
+            const tok = p.peekRight(offset);
+            if (tok.type == .dot) {
+                offset += 1;
+                if (offset < MAX_SIMPLE_TYPE_LOOKAHEAD and p.peekRight(offset).type == .identifier) {
+                    offset += 1;
+                } else {
+                    return false;
+                }
+            } else {
+                break;
+            }
+        }
+
+        // Skip generics <...>
+        if (offset < MAX_SIMPLE_TYPE_LOOKAHEAD and p.peekRight(offset).type == .lessthan) {
+            offset = GenericScanner.skipGenerics(p, offset + 1, MAX_GENERIC_LOOKAHEAD) orelse return false;
+        }
+
+        // Skip array brackets []
+        while (offset < MAX_SIMPLE_TYPE_LOOKAHEAD) {
+            const tok = p.peekRight(offset);
+            if (tok.type == .lbracket) {
+                offset += 1;
+                if (offset < MAX_SIMPLE_TYPE_LOOKAHEAD and p.peekRight(offset).type == .rbracket) {
+                    offset += 1;
+                } else {
+                    return false;
+                }
+            } else {
+                break;
+            }
+        }
+
+        // Must be followed by identifier then =
+        if (offset >= MAX_SIMPLE_TYPE_LOOKAHEAD) return false;
+        if (p.peekRight(offset).type != .identifier) return false;
+        offset += 1;
+
+        // Check for = (variable declaration with initialization)
+        return offset < MAX_SIMPLE_TYPE_LOOKAHEAD and p.peekRight(offset).type == .equal;
+    }
 };
 
 // ============================================================================
@@ -1589,8 +1643,10 @@ fn parseSwitchStatement(p: *Parser) void {
 fn parseTryResourceSpecification(p: *Parser) void {
     p.expectToken(.lparen);
 
-    // Parse resources: Type name = expr; Type name = expr; ...
+    // Parse resources: Type name = expr; Type name = expr; ... or just expr (Java 9+)
     while (!p.matchToken(.rparen) and p.peek().type != .eof) {
+        const before = p.peek();
+
         // Skip annotations and modifiers (final, etc.)
         while (p.matchToken(.at) or p.matchToken(.final_keyword)) {
             if (p.matchToken(.at)) {
@@ -1600,16 +1656,31 @@ fn parseTryResourceSpecification(p: *Parser) void {
             }
         }
 
-        // Parse resource: Type name = expression
-        parseType(p);
+        // Try to determine if this is "Type name = expr" or just "expr"
+        // If it's a type followed by identifier and =, parse as variable declaration
+        // Otherwise, parse as expression (Java 9+ effectively final variable)
+        const is_var_decl = Lookahead.isVariableDeclaration(p);
 
-        if (p.consumeToken(.identifier)) |name_tok| {
-            p.addSibling(.LocalVariableDeclaration, name_tok.str, @intCast(name_tok.offset));
+        if (is_var_decl) {
+            // Parse resource: Type name = expression
+            parseType(p);
+
+            if (p.consumeToken(.identifier)) |name_tok| {
+                p.addSibling(.LocalVariableDeclaration, name_tok.str, @intCast(name_tok.offset));
+            }
+
+            if (p.matchToken(.equal)) {
+                p.advance();
+                parseExpression(p);
+            }
+        } else {
+            // Java 9+: just an expression (effectively final variable)
+            parseExpression(p);
         }
 
-        if (p.matchToken(.equal)) {
+        // If no progress was made, skip the token to avoid infinite loop
+        if (p.peek().type == before.type and p.peek().offset == before.offset) {
             p.advance();
-            parseExpression(p);
         }
 
         // Resources separated by semicolon

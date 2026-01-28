@@ -170,8 +170,8 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 next_token = .{ .offset = i, .type = .number, .str = undefined };
                 continue :tokenize_loop .numeric;
             },
-            ' ', '\t', '\n', '\r', 0x0c => {
-                // 0x0c is form feed (\f)
+            ' ', '\t', '\n', '\r', 0x0c, 0x1a, '`', '#' => {
+                // 0x0c is form feed (\f), 0x1a is SUB (Ctrl+Z), '`' is backtick, '#' is not valid in Java
                 i += 1;
                 continue :tokenize_loop .start;
             },
@@ -786,7 +786,12 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 continue :tokenize_loop .string_double;
             },
             0 => {
-                std.debug.panic("Unterminated string literal", .{});
+                // End of file or null byte - close the string literal
+                const handle = try string_table.put(text[next_token.offset..i]);
+                next_token.str = handle;
+                next_token.type = .string_literal;
+                try tokens.append(gpa, next_token);
+                break :tokenize_loop;
             },
             else => {
                 i += 1;
@@ -811,7 +816,12 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 continue :tokenize_loop .string_single;
             },
             0 => {
-                std.debug.panic("Unterminated char literal", .{});
+                // End of file or null byte - close the char literal
+                const handle = try string_table.put(text[next_token.offset..i]);
+                next_token.str = handle;
+                next_token.type = .char_literal;
+                try tokens.append(gpa, next_token);
+                break :tokenize_loop;
             },
             else => {
                 i += 1;
