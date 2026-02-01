@@ -17,6 +17,25 @@ pub fn build(b: *std.Build) void {
 
     b.installArtifact(exe);
 
+    // LSP Server executable
+    const lsp_mod = b.createModule(.{
+        .root_source_file = b.path("src/lsp_main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const lsp_exe = b.addExecutable(.{
+        .name = "java-lsp",
+        .root_module = lsp_mod,
+    });
+
+    b.installArtifact(lsp_exe);
+
+    const run_lsp = b.addRunArtifact(lsp_exe);
+    run_lsp.step.dependOn(b.getInstallStep());
+    const lsp_step = b.step("lsp", "Run the LSP server");
+    lsp_step.dependOn(&run_lsp.step);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
 

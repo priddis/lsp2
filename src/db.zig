@@ -1,82 +1,993 @@
 const std = @import("std");
-const StringHandle = @import("StringTable.zig").StringHandle;
-const FileHandle = enum(u32) { _ };
+const StringTable = @import("StringTable.zig");
+const StringHandle = StringTable.StringHandle;
 
-classes: std.ArrayListUnmanaged(Class),
-methods: std.ArrayListUnmanaged(Method),
-parameters: std.ArrayListUnmanaged(Parameter),
+const Db = @This();
 
-const Class = struct {
-    name: StringHandle,
-    file: FileHandle,
-    offset: u32,
-    methods: Method.Slice,
-    fields: Field.Slice,
-    const Slice = struct { offset: u32, length: u32 };
-    const Index = enum(u32) {
-        Object,
-        String,
-        Thread,
-        Class,
-        Enum,
-        Number,
-        Process,
-        byte,
-        Byte,
-        short,
-        Short,
-        int,
-        Integer,
-        long,
-        Long,
-        boolean,
-        Boolean,
-        char,
-        Character,
-        float,
-        Float,
-        double,
-        Double,
+// Core storage
+allocator: std.mem.Allocator,
+strings: *StringTable,
+
+// Generation tracking for incremental updates
+current_generation: u32 = 1,
+file_generations: std.AutoHashMapUnmanaged(File.Index, u32) = .{},
+
+// Entity arrays
+files: std.ArrayListUnmanaged(File) = .{},
+packages: std.ArrayListUnmanaged(Package) = .{},
+classes: std.ArrayListUnmanaged(Class) = .{},
+methods: std.ArrayListUnmanaged(Method) = .{},
+fields: std.ArrayListUnmanaged(Field) = .{},
+parameters: std.ArrayListUnmanaged(Parameter) = .{},
+imports: std.ArrayListUnmanaged(Import) = .{},
+type_params: std.ArrayListUnmanaged(TypeParam) = .{},
+
+// Shared storage for qualified name parts
+package_parts: std.ArrayListUnmanaged(StringHandle) = .{},
+
+// Reference tracking
+method_calls: std.ArrayListUnmanaged(MethodCall) = .{},
+field_refs: std.ArrayListUnmanaged(FieldRef) = .{},
+type_refs: std.ArrayListUnmanaged(TypeRef) = .{},
+
+// Indexes for fast lookup
+classes_by_package: std.AutoHashMapUnmanaged(Package.Index, Class.Slice) = .{},
+classes_by_file: std.AutoHashMapUnmanaged(File.Index, Class.Slice) = .{},
+methods_by_class: std.AutoHashMapUnmanaged(Class.Index, Method.Slice) = .{},
+
+// ============================================================================
+// Initialization
+// ============================================================================
+
+pub fn init(allocator: std.mem.Allocator, strings: *StringTable) Db {
+    var db = Db{
+        .allocator = allocator,
+        .strings = strings,
+    };
+
+    // Pre-populate well-known packages
+    _ = db.getOrCreatePackage(&.{}) catch return db; // default (unnamed) package at index 0
+    db.createJavaLangPackage() catch return db;
+
+    return db;
+}
+
+pub fn deinit(self: *Db) void {
+    self.files.deinit(self.allocator);
+    self.packages.deinit(self.allocator);
+    self.classes.deinit(self.allocator);
+    self.methods.deinit(self.allocator);
+    self.fields.deinit(self.allocator);
+    self.parameters.deinit(self.allocator);
+    self.imports.deinit(self.allocator);
+    self.type_params.deinit(self.allocator);
+    self.package_parts.deinit(self.allocator);
+    self.method_calls.deinit(self.allocator);
+    self.field_refs.deinit(self.allocator);
+    self.type_refs.deinit(self.allocator);
+    self.classes_by_package.deinit(self.allocator);
+    self.classes_by_file.deinit(self.allocator);
+    self.methods_by_class.deinit(self.allocator);
+    self.file_generations.deinit(self.allocator);
+}
+
+// ============================================================================
+// Incremental Indexing - Generation-based Invalidation
+// ============================================================================
+
+/// Invalidate all entities from a file before re-extraction.
+/// Call this before re-parsing a file that has changed.
+pub fn invalidateFile(self: *Db, file_index: File.Index) void {
+    // Bump global generation
+    self.current_generation += 1;
+
+    // Record this file's new generation
+    self.file_generations.put(self.allocator, file_index, self.current_generation) catch {};
+
+    // Invalidate references pointing to entities in this file
+    // References TO entities in this file will become stale automatically
+    // because those entities will have old generations.
+
+    // Also clear resolved references FROM this file so they get re-resolved
+    for (self.method_calls.items) |*call| {
+        if (call.file == file_index) {
+            call.callee = null; // Will be re-resolved
+        }
+    }
+    for (self.field_refs.items) |*ref| {
+        if (ref.file == file_index) {
+            ref.field = null; // Will be re-resolved
+        }
+    }
+    for (self.type_refs.items) |*ref| {
+        if (ref.file == file_index) {
+            ref.class = null; // Will be re-resolved
+        }
+    }
+}
+
+/// Get the current generation number for new entities.
+pub fn getCurrentGeneration(self: *const Db) u32 {
+    return self.current_generation;
+}
+
+/// Check if a class is valid (not from a stale extraction).
+pub fn isClassValid(self: *const Db, class: *const Class) bool {
+    const file_gen = self.file_generations.get(class.file) orelse return true;
+    return class.generation >= file_gen;
+}
+
+/// Check if a class index is valid.
+pub fn isClassIndexValid(self: *const Db, index: Class.Index) bool {
+    const idx = @intFromEnum(index);
+    // Primitive types and well-known classes are always valid
+    if (idx < @intFromEnum(Class.Index.prim_void) + 1) return true;
+    if (idx >= self.classes.items.len) return false;
+    return self.isClassValid(&self.classes.items[idx]);
+}
+
+/// Check if a method is valid (not from a stale extraction).
+pub fn isMethodValid(self: *const Db, method: *const Method) bool {
+    // Method validity depends on its class's validity
+    if (!self.isClassIndexValid(method.class)) return false;
+    const class = self.getClass(method.class);
+    const file_gen = self.file_generations.get(class.file) orelse return true;
+    return method.generation >= file_gen;
+}
+
+/// Check if a method index is valid.
+pub fn isMethodIndexValid(self: *const Db, index: Method.Index) bool {
+    const idx = @intFromEnum(index);
+    if (idx >= self.methods.items.len) return false;
+    return self.isMethodValid(&self.methods.items[idx]);
+}
+
+/// Check if a field is valid (not from a stale extraction).
+pub fn isFieldValid(self: *const Db, field: *const Field) bool {
+    if (!self.isClassIndexValid(field.class)) return false;
+    const class = self.getClass(field.class);
+    const file_gen = self.file_generations.get(class.file) orelse return true;
+    return field.generation >= file_gen;
+}
+
+/// Check if a field index is valid.
+pub fn isFieldIndexValid(self: *const Db, index: Field.Index) bool {
+    const idx = @intFromEnum(index);
+    if (idx >= self.fields.items.len) return false;
+    return self.isFieldValid(&self.fields.items[idx]);
+}
+
+/// Check if a type reference is valid.
+pub fn isTypeRefValid(self: *const Db, ref: *const TypeRef) bool {
+    const file_gen = self.file_generations.get(ref.file) orelse return true;
+    return ref.generation >= file_gen;
+}
+
+/// Check if a method call reference is valid.
+pub fn isMethodCallValid(self: *const Db, call: *const MethodCall) bool {
+    const file_gen = self.file_generations.get(call.file) orelse return true;
+    return call.generation >= file_gen;
+}
+
+/// Check if a field reference is valid.
+pub fn isFieldRefValid(self: *const Db, ref: *const FieldRef) bool {
+    const file_gen = self.file_generations.get(ref.file) orelse return true;
+    return ref.generation >= file_gen;
+}
+
+/// Find an existing file by path, returning its index if found.
+pub fn findFileByPath(self: *const Db, path: StringHandle) ?File.Index {
+    for (self.files.items, 0..) |file, i| {
+        if (file.path.x == path.x) {
+            return @enumFromInt(i);
+        }
+    }
+    return null;
+}
+
+fn createJavaLangPackage(self: *Db) !void {
+    const java = try self.strings.put("java");
+    const lang = try self.strings.put("lang");
+    _ = try self.getOrCreatePackage(&.{ java, lang });
+}
+
+// ============================================================================
+// Package operations
+// ============================================================================
+
+pub fn getOrCreatePackage(self: *Db, parts: []const StringHandle) !Package.Index {
+    // Search for existing package with same parts
+    for (self.packages.items, 0..) |pkg, i| {
+        if (self.partsEqual(pkg.parts, parts)) {
+            return @enumFromInt(i);
+        }
+    }
+
+    // Create new package
+    const parts_offset: u32 = @intCast(self.package_parts.items.len);
+    try self.package_parts.appendSlice(self.allocator, parts);
+
+    const index: u32 = @intCast(self.packages.items.len);
+    try self.packages.append(self.allocator, .{
+        .parts = .{ .offset = parts_offset, .length = @intCast(parts.len) },
+    });
+    return @enumFromInt(index);
+}
+
+fn partsEqual(self: *Db, slice: StringHandle.Slice, parts: []const StringHandle) bool {
+    const stored = self.getPackageParts(slice);
+    if (stored.len != parts.len) return false;
+    for (stored, parts) |a, b| {
+        if (a.x != b.x) return false;
+    }
+    return true;
+}
+
+pub fn getPackageParts(self: *const Db, slice: StringHandle.Slice) []const StringHandle {
+    return self.package_parts.items[slice.offset..][0..slice.length];
+}
+
+pub fn packageFqn(self: *const Db, pkg: Package.Index, buf: []u8) []const u8 {
+    const parts = self.getPackageParts(self.packages.items[@intFromEnum(pkg)].parts);
+    var len: usize = 0;
+    for (parts, 0..) |part, i| {
+        if (i > 0) {
+            buf[len] = '.';
+            len += 1;
+        }
+        const s = self.strings.toSlice(part);
+        @memcpy(buf[len..][0..s.len], s);
+        len += s.len;
+    }
+    return buf[0..len];
+}
+
+// ============================================================================
+// Class operations
+// ============================================================================
+
+pub fn addClass(self: *Db, class: Class) !Class.Index {
+    const index: u32 = @intCast(self.classes.items.len);
+    try self.classes.append(self.allocator, class);
+    return @enumFromInt(index);
+}
+
+pub fn getClass(self: *const Db, index: Class.Index) *const Class {
+    return &self.classes.items[@intFromEnum(index)];
+}
+
+pub fn getClassMut(self: *Db, index: Class.Index) *Class {
+    return &self.classes.items[@intFromEnum(index)];
+}
+
+pub fn classFqn(self: *const Db, class: Class, buf: []u8) []const u8 {
+    var len = self.packageFqn(class.package, buf).len;
+    if (len > 0) {
+        buf[len] = '.';
+        len += 1;
+    }
+    const name = self.strings.toSlice(class.name);
+    @memcpy(buf[len..][0..name.len], name);
+    return buf[0 .. len + name.len];
+}
+
+pub fn findClassInPackage(self: *const Db, pkg: Package.Index, name: StringHandle) ?Class.Index {
+    // First try the index if available
+    if (self.classes_by_package.get(pkg)) |slice| {
+        for (self.classes.items[slice.offset..][0..slice.length], 0..) |class, i| {
+            if (class.name.x == name.x and self.isClassValid(&class)) {
+                return @enumFromInt(slice.offset + i);
+            }
+        }
+    }
+
+    // Fall back to linear scan (needed when index is stale or not built)
+    for (self.classes.items, 0..) |class, i| {
+        if (class.package == pkg and class.name.x == name.x and self.isClassValid(&class)) {
+            return @enumFromInt(i);
+        }
+    }
+    return null;
+}
+
+// ============================================================================
+// Method operations
+// ============================================================================
+
+pub fn addMethod(self: *Db, method: Method) !Method.Index {
+    const index: u32 = @intCast(self.methods.items.len);
+    try self.methods.append(self.allocator, method);
+    return @enumFromInt(index);
+}
+
+pub fn getMethod(self: *const Db, index: Method.Index) *const Method {
+    return &self.methods.items[@intFromEnum(index)];
+}
+
+pub fn getMethodMut(self: *Db, index: Method.Index) *Method {
+    return &self.methods.items[@intFromEnum(index)];
+}
+
+pub fn getMethodsSlice(self: *const Db, slice: Method.Slice) []const Method {
+    return self.methods.items[slice.offset..][0..slice.length];
+}
+
+// ============================================================================
+// Field operations
+// ============================================================================
+
+pub fn addField(self: *Db, field: Field) !Field.Index {
+    const index: u32 = @intCast(self.fields.items.len);
+    try self.fields.append(self.allocator, field);
+    return @enumFromInt(index);
+}
+
+pub fn getField(self: *const Db, index: Field.Index) *const Field {
+    return &self.fields.items[@intFromEnum(index)];
+}
+
+pub fn getFieldsSlice(self: *const Db, slice: Field.Slice) []const Field {
+    return self.fields.items[slice.offset..][0..slice.length];
+}
+
+// ============================================================================
+// Import operations
+// ============================================================================
+
+pub fn addImport(self: *Db, import_decl: Import) !Import.Index {
+    const index: u32 = @intCast(self.imports.items.len);
+    try self.imports.append(self.allocator, import_decl);
+    return @enumFromInt(index);
+}
+
+pub fn getImportsSlice(self: *const Db, slice: Import.Slice) []const Import {
+    return self.imports.items[slice.offset..][0..slice.length];
+}
+
+pub fn classMatchesImport(_: *const Db, class: Class, import_decl: Import) bool {
+    if (import_decl.is_wildcard) {
+        return class.package == import_decl.package;
+    }
+    if (import_decl.class_name) |class_name| {
+        return class.package == import_decl.package and class.name.x == class_name.x;
+    }
+    return false;
+}
+
+// ============================================================================
+// File operations
+// ============================================================================
+
+pub fn addFile(self: *Db, file: File) !File.Index {
+    const index: u32 = @intCast(self.files.items.len);
+    try self.files.append(self.allocator, file);
+    return @enumFromInt(index);
+}
+
+pub fn getFile(self: *const Db, index: File.Index) *const File {
+    return &self.files.items[@intFromEnum(index)];
+}
+
+pub fn getFileMut(self: *Db, index: File.Index) *File {
+    return &self.files.items[@intFromEnum(index)];
+}
+
+// ============================================================================
+// Reference operations
+// ============================================================================
+
+pub fn addMethodCall(self: *Db, call: MethodCall) !MethodCall.Index {
+    const index: u32 = @intCast(self.method_calls.items.len);
+    try self.method_calls.append(self.allocator, call);
+    return @enumFromInt(index);
+}
+
+pub fn addFieldRef(self: *Db, ref: FieldRef) !FieldRef.Index {
+    const index: u32 = @intCast(self.field_refs.items.len);
+    try self.field_refs.append(self.allocator, ref);
+    return @enumFromInt(index);
+}
+
+pub fn addTypeRef(self: *Db, ref: TypeRef) !TypeRef.Index {
+    const index: u32 = @intCast(self.type_refs.items.len);
+    try self.type_refs.append(self.allocator, ref);
+    return @enumFromInt(index);
+}
+
+pub fn getMethodCallsSlice(self: *const Db, slice: MethodCall.Slice) []const MethodCall {
+    return self.method_calls.items[slice.offset..][0..slice.length];
+}
+
+pub fn getFieldRefsSlice(self: *const Db, slice: FieldRef.Slice) []const FieldRef {
+    return self.field_refs.items[slice.offset..][0..slice.length];
+}
+
+pub fn getTypeRefsSlice(self: *const Db, slice: TypeRef.Slice) []const TypeRef {
+    return self.type_refs.items[slice.offset..][0..slice.length];
+}
+
+// ============================================================================
+// Parameter operations
+// ============================================================================
+
+pub fn addParameter(self: *Db, param: Parameter) !Parameter.Index {
+    const index: u32 = @intCast(self.parameters.items.len);
+    try self.parameters.append(self.allocator, param);
+    return @enumFromInt(index);
+}
+
+pub fn getParametersSlice(self: *const Db, slice: Parameter.Slice) []const Parameter {
+    return self.parameters.items[slice.offset..][0..slice.length];
+}
+
+// ============================================================================
+// Type parameter operations
+// ============================================================================
+
+pub fn addTypeParam(self: *Db, param: TypeParam) !TypeParam.Index {
+    const index: u32 = @intCast(self.type_params.items.len);
+    try self.type_params.append(self.allocator, param);
+    return @enumFromInt(index);
+}
+
+pub fn getTypeParamsSlice(self: *const Db, slice: TypeParam.Slice) []const TypeParam {
+    return self.type_params.items[slice.offset..][0..slice.length];
+}
+
+// ============================================================================
+// Entity Types
+// ============================================================================
+
+pub const Visibility = enum(u2) {
+    private,
+    package_private, // default
+    protected,
+    public,
+};
+
+pub const File = struct {
+    path: StringHandle,
+    package: Package.Index,
+    imports: Import.Slice,
+    top_level_classes: Class.Slice,
+    last_modified: i64,
+
+    pub const Index = enum(u32) { _ };
+    pub const Slice = struct { offset: u32, length: u32 };
+};
+
+pub const Package = struct {
+    parts: StringHandle.Slice, // Indices into package_parts array
+
+    pub const Index = enum(u32) {
+        default = 0, // Unnamed package
+        java_lang = 1, // Implicit import
         _,
     };
+    pub const Slice = struct { offset: u32, length: u32 };
 };
-const Field = struct {
-    name: StringHandle,
-    type: Class.Index,
-    offset: u32,
-    const Slice = struct { offset: u32, length: u32 };
-    const Index = enum(u32) { _ };
+
+pub const Import = struct {
+    package: Package.Index,
+    class_name: ?StringHandle, // null for wildcard imports
+    is_static: bool,
+    is_wildcard: bool,
+    offset: u32, // Source location for LSP navigation
+
+    pub const Index = enum(u32) { _ };
+    pub const Slice = struct { offset: u32, length: u32 };
 };
-const Method = struct {
-    name: StringHandle,
+
+pub const Class = struct {
+    name: StringHandle, // Simple name
+    package: Package.Index,
+    file: File.Index,
     offset: u32,
+    end_offset: u32,
+
+    visibility: Visibility,
+    flags: Flags,
+
+    superclass: ?Class.Index,
+    interfaces: Class.Slice,
+
+    type_params: TypeParam.Slice,
+    enclosing: ?Class.Index, // For inner classes
+
+    methods: Method.Slice,
+    fields: Field.Slice,
+    inner_classes: Class.Slice,
+
+    // Generation for incremental invalidation
+    generation: u32 = 0,
+
+    pub const Flags = packed struct(u16) {
+        is_interface: bool = false,
+        is_enum: bool = false,
+        is_annotation: bool = false,
+        is_record: bool = false,
+        is_abstract: bool = false,
+        is_final: bool = false,
+        is_static: bool = false, // For inner classes
+        _padding: u9 = 0,
+    };
+
+    pub const Index = enum(u32) {
+        // Well-known classes from java.lang
+        Object,
+        String,
+        Class,
+        Enum,
+        Throwable,
+        Exception,
+        RuntimeException,
+        Error,
+        // Primitive wrappers
+        Byte,
+        Short,
+        Integer,
+        Long,
+        Float,
+        Double,
+        Boolean,
+        Character,
+        Void,
+        // Primitive types (pseudo-classes for type resolution)
+        prim_byte,
+        prim_short,
+        prim_int,
+        prim_long,
+        prim_float,
+        prim_double,
+        prim_boolean,
+        prim_char,
+        prim_void,
+        _,
+    };
+    pub const Slice = struct { offset: u32, length: u32 };
+};
+
+pub const Field = struct {
+    name: StringHandle,
+    class: Class.Index, // Owning class
+    type_ref: TypeRef.Index,
+    offset: u32,
+    end_offset: u32,
+
+    visibility: Visibility,
+    flags: Flags,
+
+    // Generation for incremental invalidation
+    generation: u32 = 0,
+
+    pub const Flags = packed struct(u8) {
+        is_static: bool = false,
+        is_final: bool = false,
+        is_volatile: bool = false,
+        is_transient: bool = false,
+        _padding: u4 = 0,
+    };
+
+    pub const Index = enum(u32) { _ };
+    pub const Slice = struct { offset: u32, length: u32 };
+};
+
+pub const Method = struct {
+    name: StringHandle,
+    class: Class.Index, // Owning class
+    offset: u32,
+    end_offset: u32,
+
+    visibility: Visibility,
+    flags: Flags,
+
+    return_type: ?TypeRef.Index,
     parameters: Parameter.Slice,
-    references: MethodCall.Slice,
-    const Slice = struct { offset: u32, length: u32 };
-    const Index = enum(u32) { _ };
+    type_params: TypeParam.Slice,
+    throws: Class.Slice,
+
+    // References FROM this method
+    outgoing_calls: MethodCall.Slice,
+    field_accesses: FieldRef.Slice,
+    type_usages: TypeRef.Slice,
+
+    // References TO this method (populated during resolution)
+    incoming_calls: MethodCall.Slice,
+
+    // Generation for incremental invalidation
+    generation: u32 = 0,
+
+    pub const Flags = packed struct(u16) {
+        is_constructor: bool = false,
+        is_static: bool = false,
+        is_abstract: bool = false,
+        is_final: bool = false,
+        is_synchronized: bool = false,
+        is_native: bool = false,
+        is_default: bool = false, // Interface default method
+        is_varargs: bool = false,
+        _padding: u8 = 0,
+    };
+
+    pub const Index = enum(u32) { _ };
+    pub const Slice = struct { offset: u32, length: u32 };
 };
-const Parameter = struct {
+
+pub const Parameter = struct {
     name: StringHandle,
-    type: Class.Index,
+    type_ref: TypeRef.Index,
     offset: u32,
-    const Slice = struct { offset: u32, length: u32 };
-    const Index = enum(u32) { _ };
-};
-const MethodCall = struct {
-    file: FileHandle,
-    offset: u32,
-    const Slice = struct { offset: u32, length: u32 };
-    const Index = enum(u32) { _ };
+    is_final: bool,
+    is_varargs: bool,
+
+    pub const Index = enum(u32) { _ };
+    pub const Slice = struct { offset: u32, length: u32 };
 };
 
-// GoToDefinition(Method)
-//      1. Determine type of local variable and parameters| a.doThing() -> var a = new myType();
-//      2. Search local imports for full namespace type name| myType -> import com.namespace.myType -> Class.Index(com.namespace.myType)
-//      3. Lookup class from class list for method slice| Classes[Class.Index(myType)] -> myType.methods
-//      4. Search for method name match| Methods[myType.methods] == doThing()
-//      5. Search parameters for matching types
-//      6. Return file info and offset from Class.file and Method.offset
+pub const TypeParam = struct {
+    name: StringHandle, // e.g., "T", "E"
+    bounds: Class.Slice, // extends bounds
+    offset: u32,
 
-// FindReferences(Method)
-//      1. GoToDefinition(Method) to lookup Method struct
-//      2. Return references
+    pub const Index = enum(u32) { _ };
+    pub const Slice = struct { offset: u32, length: u32 };
+};
+
+pub const MethodCall = struct {
+    caller: Method.Index, // Method containing the call
+    callee: ?Method.Index, // Resolved target (null if unresolved)
+    name: StringHandle, // Method name being called
+    file: File.Index,
+    offset: u32,
+    receiver_type: ?Class.Index, // Type of object being called on
+
+    // Generation for incremental invalidation
+    generation: u32 = 0,
+
+    pub const Index = enum(u32) { _ };
+    pub const Slice = struct { offset: u32, length: u32 };
+};
+
+pub const FieldRef = struct {
+    accessor: Method.Index, // Method accessing the field
+    field: ?Field.Index, // Resolved field (null if unresolved)
+    name: StringHandle, // Field name being accessed
+    file: File.Index,
+    offset: u32,
+    is_write: bool, // true for assignments
+
+    // Generation for incremental invalidation
+    generation: u32 = 0,
+
+    pub const Index = enum(u32) { _ };
+    pub const Slice = struct { offset: u32, length: u32 };
+};
+
+pub const TypeRef = struct {
+    class: ?Class.Index, // Resolved type (null if unresolved)
+    name: StringHandle, // As written in source (simple name)
+    parts: StringHandle.Slice, // For qualified names, empty for simple names
+    file: File.Index,
+    offset: u32,
+    context: Context,
+    array_dimensions: u8, // 0 for non-arrays
+
+    // Generation for incremental invalidation
+    generation: u32 = 0,
+
+    pub const Context = enum {
+        extends,
+        implements,
+        permits,
+        field_type,
+        return_type,
+        parameter_type,
+        local_variable,
+        cast,
+        instanceof,
+        new_expression,
+        type_argument,
+        throws,
+        annotation,
+    };
+
+    pub const Index = enum(u32) { _ };
+    pub const Slice = struct { offset: u32, length: u32 };
+};
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "init and deinit" {
+    var strings = StringTable.init(std.testing.allocator);
+    defer strings.deinit();
+
+    var db = Db.init(std.testing.allocator, &strings);
+    defer db.deinit();
+
+    // Should have default and java.lang packages
+    try std.testing.expectEqual(@as(usize, 2), db.packages.items.len);
+}
+
+test "package creation and lookup" {
+    var strings = StringTable.init(std.testing.allocator);
+    defer strings.deinit();
+
+    var db = Db.init(std.testing.allocator, &strings);
+    defer db.deinit();
+
+    const com = try strings.put("com");
+    const example = try strings.put("example");
+    const util = try strings.put("util");
+
+    const pkg1 = try db.getOrCreatePackage(&.{ com, example });
+    const pkg2 = try db.getOrCreatePackage(&.{ com, example, util });
+    const pkg3 = try db.getOrCreatePackage(&.{ com, example }); // Should return same as pkg1
+
+    try std.testing.expect(pkg1 != pkg2);
+    try std.testing.expectEqual(pkg1, pkg3);
+
+    // Check FQN generation
+    var buf: [256]u8 = undefined;
+    const fqn1 = db.packageFqn(pkg1, &buf);
+    try std.testing.expectEqualStrings("com.example", fqn1);
+
+    const fqn2 = db.packageFqn(pkg2, &buf);
+    try std.testing.expectEqualStrings("com.example.util", fqn2);
+}
+
+test "class FQN" {
+    var strings = StringTable.init(std.testing.allocator);
+    defer strings.deinit();
+
+    var db = Db.init(std.testing.allocator, &strings);
+    defer db.deinit();
+
+    const com = try strings.put("com");
+    const example = try strings.put("example");
+    const my_class = try strings.put("MyClass");
+
+    const pkg = try db.getOrCreatePackage(&.{ com, example });
+
+    const class = Class{
+        .name = my_class,
+        .package = pkg,
+        .file = @enumFromInt(0),
+        .offset = 0,
+        .end_offset = 100,
+        .visibility = .public,
+        .flags = .{},
+        .superclass = null,
+        .interfaces = .{ .offset = 0, .length = 0 },
+        .type_params = .{ .offset = 0, .length = 0 },
+        .enclosing = null,
+        .methods = .{ .offset = 0, .length = 0 },
+        .fields = .{ .offset = 0, .length = 0 },
+        .inner_classes = .{ .offset = 0, .length = 0 },
+    };
+
+    var buf: [256]u8 = undefined;
+    const fqn = db.classFqn(class, &buf);
+    try std.testing.expectEqualStrings("com.example.MyClass", fqn);
+}
+
+test "import matching" {
+    var strings = StringTable.init(std.testing.allocator);
+    defer strings.deinit();
+
+    var db = Db.init(std.testing.allocator, &strings);
+    defer db.deinit();
+
+    const com = try strings.put("com");
+    const example = try strings.put("example");
+    const my_class = try strings.put("MyClass");
+    const other_class = try strings.put("OtherClass");
+
+    const pkg = try db.getOrCreatePackage(&.{ com, example });
+
+    const class = Class{
+        .name = my_class,
+        .package = pkg,
+        .file = @enumFromInt(0),
+        .offset = 0,
+        .end_offset = 100,
+        .visibility = .public,
+        .flags = .{},
+        .superclass = null,
+        .interfaces = .{ .offset = 0, .length = 0 },
+        .type_params = .{ .offset = 0, .length = 0 },
+        .enclosing = null,
+        .methods = .{ .offset = 0, .length = 0 },
+        .fields = .{ .offset = 0, .length = 0 },
+        .inner_classes = .{ .offset = 0, .length = 0 },
+    };
+
+    // Wildcard import should match
+    const wildcard_import = Import{
+        .package = pkg,
+        .class_name = null,
+        .is_static = false,
+        .is_wildcard = true,
+        .offset = 0,
+    };
+    try std.testing.expect(db.classMatchesImport(class, wildcard_import));
+
+    // Explicit import with matching name should match
+    const explicit_import = Import{
+        .package = pkg,
+        .class_name = my_class,
+        .is_static = false,
+        .is_wildcard = false,
+        .offset = 0,
+    };
+    try std.testing.expect(db.classMatchesImport(class, explicit_import));
+
+    // Explicit import with different name should not match
+    const other_import = Import{
+        .package = pkg,
+        .class_name = other_class,
+        .is_static = false,
+        .is_wildcard = false,
+        .offset = 0,
+    };
+    try std.testing.expect(!db.classMatchesImport(class, other_import));
+}
+
+test "incremental indexing - invalidation filters stale entities" {
+    var strings = StringTable.init(std.testing.allocator);
+    defer strings.deinit();
+
+    var db = Db.init(std.testing.allocator, &strings);
+    defer db.deinit();
+
+    const com = try strings.put("com");
+    const example = try strings.put("example");
+    const my_class = try strings.put("MyClass");
+    const old_method = try strings.put("oldMethod");
+    const new_method = try strings.put("newMethod");
+    const test_file = try strings.put("Test.java");
+
+    const pkg = try db.getOrCreatePackage(&.{ com, example });
+
+    // Create a file entry
+    const file_index = try db.addFile(.{
+        .path = test_file,
+        .package = pkg,
+        .imports = .{ .offset = 0, .length = 0 },
+        .top_level_classes = .{ .offset = 0, .length = 0 },
+        .last_modified = 0,
+    });
+
+    // Record initial generation for this file
+    try db.file_generations.put(db.allocator, file_index, db.current_generation);
+
+    // Add a class with generation 1
+    const class_v1 = Class{
+        .name = my_class,
+        .package = pkg,
+        .file = file_index,
+        .offset = 0,
+        .end_offset = 100,
+        .visibility = .public,
+        .flags = .{},
+        .superclass = null,
+        .interfaces = .{ .offset = 0, .length = 0 },
+        .type_params = .{ .offset = 0, .length = 0 },
+        .enclosing = null,
+        .methods = .{ .offset = 0, .length = 0 },
+        .fields = .{ .offset = 0, .length = 0 },
+        .inner_classes = .{ .offset = 0, .length = 0 },
+        .generation = db.current_generation,
+    };
+    const class_idx = try db.addClass(class_v1);
+
+    // Add a method with generation 1
+    const method_v1 = Method{
+        .name = old_method,
+        .class = class_idx,
+        .offset = 10,
+        .end_offset = 50,
+        .visibility = .public,
+        .flags = .{},
+        .return_type = null,
+        .parameters = .{ .offset = 0, .length = 0 },
+        .type_params = .{ .offset = 0, .length = 0 },
+        .throws = .{ .offset = 0, .length = 0 },
+        .outgoing_calls = .{ .offset = 0, .length = 0 },
+        .field_accesses = .{ .offset = 0, .length = 0 },
+        .type_usages = .{ .offset = 0, .length = 0 },
+        .incoming_calls = .{ .offset = 0, .length = 0 },
+        .generation = db.current_generation,
+    };
+    _ = try db.addMethod(method_v1);
+
+    // Verify class and method are valid
+    try std.testing.expect(db.isClassValid(&db.classes.items[0]));
+    try std.testing.expect(db.isMethodValid(&db.methods.items[0]));
+
+    // Verify we can find the class
+    const found_before = db.findClassInPackage(pkg, my_class);
+    try std.testing.expect(found_before != null);
+
+    // Simulate file change: invalidate the file
+    db.invalidateFile(file_index);
+
+    // Old class and method should now be invalid (stale)
+    try std.testing.expect(!db.isClassValid(&db.classes.items[0]));
+    try std.testing.expect(!db.isMethodValid(&db.methods.items[0]));
+
+    // findClassInPackage should NOT find the stale class anymore
+    const found_after_invalidate = db.findClassInPackage(pkg, my_class);
+    try std.testing.expect(found_after_invalidate == null);
+
+    // Add new version of the class with current generation
+    const class_v2 = Class{
+        .name = my_class,
+        .package = pkg,
+        .file = file_index,
+        .offset = 0,
+        .end_offset = 150, // Different end offset
+        .visibility = .public,
+        .flags = .{},
+        .superclass = null,
+        .interfaces = .{ .offset = 0, .length = 0 },
+        .type_params = .{ .offset = 0, .length = 0 },
+        .enclosing = null,
+        .methods = .{ .offset = 0, .length = 0 },
+        .fields = .{ .offset = 0, .length = 0 },
+        .inner_classes = .{ .offset = 0, .length = 0 },
+        .generation = db.current_generation,
+    };
+    const class_idx_v2 = try db.addClass(class_v2);
+
+    // Add new method
+    const method_v2 = Method{
+        .name = new_method,
+        .class = class_idx_v2,
+        .offset = 10,
+        .end_offset = 60,
+        .visibility = .public,
+        .flags = .{},
+        .return_type = null,
+        .parameters = .{ .offset = 0, .length = 0 },
+        .type_params = .{ .offset = 0, .length = 0 },
+        .throws = .{ .offset = 0, .length = 0 },
+        .outgoing_calls = .{ .offset = 0, .length = 0 },
+        .field_accesses = .{ .offset = 0, .length = 0 },
+        .type_usages = .{ .offset = 0, .length = 0 },
+        .incoming_calls = .{ .offset = 0, .length = 0 },
+        .generation = db.current_generation,
+    };
+    _ = try db.addMethod(method_v2);
+
+    // New class and method should be valid
+    try std.testing.expect(db.isClassValid(&db.classes.items[1]));
+    try std.testing.expect(db.isMethodValid(&db.methods.items[1]));
+
+    // Old ones are still invalid
+    try std.testing.expect(!db.isClassValid(&db.classes.items[0]));
+    try std.testing.expect(!db.isMethodValid(&db.methods.items[0]));
+
+    // findClassInPackage should find the NEW class
+    const found_new = db.findClassInPackage(pkg, my_class);
+    try std.testing.expect(found_new != null);
+    try std.testing.expectEqual(class_idx_v2, found_new.?);
+
+    // Total entities in arrays: 2 classes, 2 methods (old + new)
+    // But only 1 of each is valid
+    try std.testing.expectEqual(@as(usize, 2), db.classes.items.len);
+    try std.testing.expectEqual(@as(usize, 2), db.methods.items.len);
+
+    var valid_classes: usize = 0;
+    for (db.classes.items) |*class| {
+        if (db.isClassValid(class)) valid_classes += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), valid_classes);
+
+    var valid_methods: usize = 0;
+    for (db.methods.items) |*method| {
+        if (db.isMethodValid(method)) valid_methods += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), valid_methods);
+}

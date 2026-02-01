@@ -1,0 +1,1048 @@
+const std = @import("std");
+const types = @import("lsp_types.zig");
+const Transport = @import("lsp_transport.zig").Transport;
+const Db = @import("db.zig");
+const Ast = @import("Ast.zig");
+const Parser = @import("Parser.zig");
+const Extractor = @import("extractor.zig");
+const Resolver = @import("resolver.zig");
+const StringTable = @import("StringTable.zig");
+
+const log = std.log.scoped(.lsp);
+
+pub const Server = struct {
+    allocator: std.mem.Allocator,
+    transport: Transport,
+    strings: StringTable,
+    db: Db,
+
+    // Open documents (uri -> content)
+    documents: std.StringHashMap(Document),
+
+    // State
+    initialized: bool = false,
+    shutdown_requested: bool = false,
+    root_uri: ?[]const u8 = null,
+
+    const Document = struct {
+        content: [:0]u8,
+        version: i32,
+        ast: ?Ast,
+        file_index: ?Db.File.Index,
+
+        fn deinit(self: *Document, allocator: std.mem.Allocator) void {
+            allocator.free(self.content);
+            if (self.ast) |*ast| ast.deinit();
+        }
+    };
+
+    pub fn init(allocator: std.mem.Allocator) Server {
+        return .{
+            .allocator = allocator,
+            .transport = Transport.init(allocator),
+            .strings = StringTable.init(allocator),
+            .db = undefined, // Initialized in start()
+            .documents = std.StringHashMap(Document).init(allocator),
+        };
+    }
+
+    /// Must be called after init() before using the server.
+    /// This is needed because db holds a pointer to strings.
+    pub fn start(self: *Server) void {
+        self.db = Db.init(self.allocator, &self.strings);
+    }
+
+    pub fn deinit(self: *Server) void {
+        var iter = self.documents.iterator();
+        while (iter.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            entry.value_ptr.deinit(self.allocator);
+        }
+        self.documents.deinit();
+        self.db.deinit();
+        self.strings.deinit();
+        self.transport.deinit();
+        if (self.root_uri) |uri| self.allocator.free(uri);
+    }
+
+    pub fn run(self: *Server) !void {
+        log.info("Java LSP server starting...", .{});
+
+        while (!self.shutdown_requested) {
+            const message = self.transport.readMessage() catch |err| {
+                if (err == error.EndOfStream) {
+                    log.info("Client disconnected", .{});
+                    break;
+                }
+                log.err("Failed to read message: {}", .{err});
+                continue;
+            };
+            defer message.deinit();
+
+            self.handleMessage(message.value) catch |err| {
+                log.err("Failed to handle message: {}", .{err});
+            };
+        }
+
+        log.info("Server shutting down", .{});
+    }
+
+    fn handleMessage(self: *Server, message: std.json.Value) !void {
+        const obj = message.object;
+
+        // Get request ID (null for notifications)
+        const id: ?types.JsonRpcMessage.Id = blk: {
+            if (obj.get("id")) |id_val| {
+                switch (id_val) {
+                    .integer => |i| break :blk .{ .integer = i },
+                    .string => |s| break :blk .{ .string = s },
+                    else => break :blk null,
+                }
+            }
+            break :blk null;
+        };
+
+        // Get method
+        const method = obj.get("method") orelse {
+            if (id) |i| {
+                try self.transport.sendError(i, types.ResponseError.Code.InvalidRequest, "Missing method");
+            }
+            return;
+        };
+        const method_str = method.string;
+
+        // Get params
+        const params = obj.get("params");
+
+        // Dispatch based on method
+        if (std.mem.eql(u8, method_str, "initialize")) {
+            try self.handleInitialize(id.?, params);
+        } else if (std.mem.eql(u8, method_str, "initialized")) {
+            try self.handleInitialized();
+        } else if (std.mem.eql(u8, method_str, "shutdown")) {
+            try self.handleShutdown(id.?);
+        } else if (std.mem.eql(u8, method_str, "exit")) {
+            self.shutdown_requested = true;
+        } else if (std.mem.eql(u8, method_str, "textDocument/didOpen")) {
+            try self.handleDidOpen(params.?);
+        } else if (std.mem.eql(u8, method_str, "textDocument/didChange")) {
+            try self.handleDidChange(params.?);
+        } else if (std.mem.eql(u8, method_str, "textDocument/didClose")) {
+            try self.handleDidClose(params.?);
+        } else if (std.mem.eql(u8, method_str, "textDocument/didSave")) {
+            // No action needed for now
+        } else if (std.mem.eql(u8, method_str, "textDocument/definition")) {
+            try self.handleDefinition(id.?, params.?);
+        } else if (std.mem.eql(u8, method_str, "textDocument/references")) {
+            try self.handleReferences(id.?, params.?);
+        } else if (std.mem.eql(u8, method_str, "textDocument/hover")) {
+            try self.handleHover(id.?, params.?);
+        } else if (std.mem.eql(u8, method_str, "textDocument/documentSymbol")) {
+            try self.handleDocumentSymbol(id.?, params.?);
+        } else if (std.mem.eql(u8, method_str, "workspace/symbol")) {
+            try self.handleWorkspaceSymbol(id.?, params.?);
+        } else if (std.mem.eql(u8, method_str, "$/cancelRequest")) {
+            // Ignore cancel requests for now
+        } else if (std.mem.eql(u8, method_str, "$/setTrace")) {
+            // Ignore trace settings
+        } else {
+            if (id) |i| {
+                try self.transport.sendError(i, types.ResponseError.Code.MethodNotFound, "Method not found");
+            }
+        }
+    }
+
+    // ========================================================================
+    // Lifecycle Handlers
+    // ========================================================================
+
+    fn handleInitialize(self: *Server, id: types.JsonRpcMessage.Id, params: ?std.json.Value) !void {
+        if (params) |p| {
+            if (p.object.get("rootUri")) |root| {
+                if (root != .null) {
+                    self.root_uri = try self.allocator.dupe(u8, root.string);
+                }
+            }
+        }
+
+        const result = types.InitializeResult{
+            .capabilities = .{
+                .textDocumentSync = .{
+                    .openClose = true,
+                    .change = .Full,
+                    .save = .{ .includeText = true },
+                },
+                .hoverProvider = true,
+                .definitionProvider = true,
+                .referencesProvider = true,
+                .documentSymbolProvider = true,
+                .workspaceSymbolProvider = true,
+            },
+            .serverInfo = .{
+                .name = "java-lsp",
+                .version = "0.1.0",
+            },
+        };
+
+        try self.transport.sendResponse(id, result);
+    }
+
+    fn handleInitialized(self: *Server) !void {
+        self.initialized = true;
+        log.info("Server initialized", .{});
+
+        // Index workspace if root_uri is set
+        if (self.root_uri) |uri| {
+            self.indexWorkspace(uri) catch |err| {
+                log.err("Failed to index workspace: {}", .{err});
+            };
+        }
+    }
+
+    fn handleShutdown(self: *Server, id: types.JsonRpcMessage.Id) !void {
+        self.shutdown_requested = true;
+        try self.transport.sendNullResponse(id);
+    }
+
+    // ========================================================================
+    // Document Sync Handlers
+    // ========================================================================
+
+    fn handleDidOpen(self: *Server, params: std.json.Value) !void {
+        const text_doc = params.object.get("textDocument").?.object;
+        const uri = text_doc.get("uri").?.string;
+        const text = text_doc.get("text").?.string;
+        const version = @as(i32, @intCast(text_doc.get("version").?.integer));
+
+        // Store document
+        const uri_copy = try self.allocator.dupe(u8, uri);
+        errdefer self.allocator.free(uri_copy);
+
+        const content = try self.allocator.allocSentinel(u8, text.len, 0);
+        @memcpy(content, text);
+
+        var doc = Document{
+            .content = content,
+            .version = version,
+            .ast = null,
+            .file_index = null,
+        };
+
+        // Parse and extract
+        self.parseDocument(&doc, uri) catch |err| {
+            log.err("Failed to parse document {s}: {}", .{ uri, err });
+        };
+
+        try self.documents.put(uri_copy, doc);
+
+        // Send diagnostics
+        try self.publishDiagnostics(uri, &doc);
+    }
+
+    fn handleDidChange(self: *Server, params: std.json.Value) !void {
+        const text_doc = params.object.get("textDocument").?.object;
+        const uri = text_doc.get("uri").?.string;
+        const version = @as(i32, @intCast(text_doc.get("version").?.integer));
+        const changes = params.object.get("contentChanges").?.array;
+
+        const doc = self.documents.getPtr(uri) orelse return;
+
+        // For full sync, take the last change
+        if (changes.items.len > 0) {
+            const last_change = changes.items[changes.items.len - 1].object;
+            const text = last_change.get("text").?.string;
+
+            // Free old content
+            self.allocator.free(doc.content);
+            if (doc.ast) |*ast| ast.deinit();
+
+            // Store new content
+            const content = try self.allocator.allocSentinel(u8, text.len, 0);
+            @memcpy(content, text);
+            doc.content = content;
+            doc.version = version;
+            doc.ast = null;
+
+            // Re-parse
+            self.parseDocument(doc, uri) catch |err| {
+                log.err("Failed to parse document {s}: {}", .{ uri, err });
+            };
+
+            // Send diagnostics
+            try self.publishDiagnostics(uri, doc);
+        }
+    }
+
+    fn handleDidClose(self: *Server, params: std.json.Value) !void {
+        const text_doc = params.object.get("textDocument").?.object;
+        const uri = text_doc.get("uri").?.string;
+
+        if (self.documents.fetchRemove(uri)) |kv| {
+            self.allocator.free(kv.key);
+            var doc = kv.value;
+            doc.deinit(self.allocator);
+        }
+    }
+
+    // ========================================================================
+    // Feature Handlers
+    // ========================================================================
+
+    fn handleDefinition(self: *Server, id: types.JsonRpcMessage.Id, params: std.json.Value) !void {
+        const text_doc = params.object.get("textDocument").?.object;
+        const uri = text_doc.get("uri").?.string;
+        const position = params.object.get("position").?.object;
+        const line = @as(u32, @intCast(position.get("line").?.integer));
+        const character = @as(u32, @intCast(position.get("character").?.integer));
+
+        const doc = self.documents.get(uri) orelse {
+            try self.transport.sendNullResponse(id);
+            return;
+        };
+
+        const ast = doc.ast orelse {
+            try self.transport.sendNullResponse(id);
+            return;
+        };
+
+        // Convert position to offset
+        const offset = self.positionToOffset(doc.content, line, character);
+
+        // Find node at offset
+        const node = ast.findNodeAtOffset(offset) orelse {
+            try self.transport.sendNullResponse(id);
+            return;
+        };
+
+        // Try to find definition
+        if (self.findDefinitionForNode(&ast, node, doc.file_index)) |def| {
+            const loc = Resolver.getDefinitionLocation(&self.db, def);
+            const file = self.db.getFile(loc.file);
+            const file_uri = self.strings.toSlice(file.path);
+
+            // Get document content for position conversion
+            const target_doc = self.documents.get(file_uri);
+            const target_content = if (target_doc) |d| d.content else doc.content;
+
+            const start_pos = self.offsetToPosition(target_content, loc.offset);
+
+            const result = types.Location{
+                .uri = file_uri,
+                .range = .{
+                    .start = start_pos,
+                    .end = start_pos,
+                },
+            };
+
+            try self.transport.sendResponse(id, result);
+        } else {
+            try self.transport.sendNullResponse(id);
+        }
+    }
+
+    fn handleReferences(self: *Server, id: types.JsonRpcMessage.Id, params: std.json.Value) !void {
+        const text_doc = params.object.get("textDocument").?.object;
+        const uri = text_doc.get("uri").?.string;
+        const position = params.object.get("position").?.object;
+        const line = @as(u32, @intCast(position.get("line").?.integer));
+        const character = @as(u32, @intCast(position.get("character").?.integer));
+
+        const doc = self.documents.get(uri) orelse {
+            try self.transport.sendResponse(id, @as([]const types.Location, &.{}));
+            return;
+        };
+
+        const ast = doc.ast orelse {
+            try self.transport.sendResponse(id, @as([]const types.Location, &.{}));
+            return;
+        };
+
+        const offset = self.positionToOffset(doc.content, line, character);
+        const node = ast.findNodeAtOffset(offset) orelse {
+            try self.transport.sendResponse(id, @as([]const types.Location, &.{}));
+            return;
+        };
+
+        var locations: std.ArrayList(types.Location) = .empty;
+        defer locations.deinit(self.allocator);
+
+        // Find what we're looking at and get its references
+        if (self.findDefinitionForNode(&ast, node, doc.file_index)) |def| {
+            switch (def) {
+                .method => |method_idx| {
+                    const refs = try Resolver.findMethodReferences(&self.db, method_idx, self.allocator);
+                    defer self.allocator.free(refs);
+
+                    for (refs) |ref_idx| {
+                        const call = self.db.method_calls.items[@intFromEnum(ref_idx)];
+                        const file = self.db.getFile(call.file);
+                        const file_uri = self.strings.toSlice(file.path);
+
+                        if (self.documents.get(file_uri)) |ref_doc| {
+                            const pos = self.offsetToPosition(ref_doc.content, call.offset);
+                            try locations.append(self.allocator, .{
+                                .uri = file_uri,
+                                .range = .{ .start = pos, .end = pos },
+                            });
+                        }
+                    }
+                },
+                .field => |field_idx| {
+                    const refs = try Resolver.findFieldReferences(&self.db, field_idx, self.allocator);
+                    defer self.allocator.free(refs);
+
+                    for (refs) |ref_idx| {
+                        const ref = self.db.field_refs.items[@intFromEnum(ref_idx)];
+                        const file = self.db.getFile(ref.file);
+                        const file_uri = self.strings.toSlice(file.path);
+
+                        if (self.documents.get(file_uri)) |ref_doc| {
+                            const pos = self.offsetToPosition(ref_doc.content, ref.offset);
+                            try locations.append(self.allocator, .{
+                                .uri = file_uri,
+                                .range = .{ .start = pos, .end = pos },
+                            });
+                        }
+                    }
+                },
+                .class => |class_idx| {
+                    const refs = try Resolver.findClassReferences(&self.db, class_idx, self.allocator);
+                    defer self.allocator.free(refs);
+
+                    for (refs) |ref_idx| {
+                        const ref = self.db.type_refs.items[@intFromEnum(ref_idx)];
+                        const file = self.db.getFile(ref.file);
+                        const file_uri = self.strings.toSlice(file.path);
+
+                        if (self.documents.get(file_uri)) |ref_doc| {
+                            const pos = self.offsetToPosition(ref_doc.content, ref.offset);
+                            try locations.append(self.allocator, .{
+                                .uri = file_uri,
+                                .range = .{ .start = pos, .end = pos },
+                            });
+                        }
+                    }
+                },
+                .parameter => {},
+            }
+        }
+
+        try self.transport.sendResponse(id, locations.items);
+    }
+
+    fn handleHover(self: *Server, id: types.JsonRpcMessage.Id, params: std.json.Value) !void {
+        const text_doc = params.object.get("textDocument").?.object;
+        const uri = text_doc.get("uri").?.string;
+        const position = params.object.get("position").?.object;
+        const line = @as(u32, @intCast(position.get("line").?.integer));
+        const character = @as(u32, @intCast(position.get("character").?.integer));
+
+        const doc = self.documents.get(uri) orelse {
+            try self.transport.sendNullResponse(id);
+            return;
+        };
+
+        const ast = doc.ast orelse {
+            try self.transport.sendNullResponse(id);
+            return;
+        };
+
+        const offset = self.positionToOffset(doc.content, line, character);
+        const node = ast.findNodeAtOffset(offset) orelse {
+            try self.transport.sendNullResponse(id);
+            return;
+        };
+
+        // Get hover info based on node type
+        var hover_buf: [1024]u8 = undefined;
+        if (self.getHoverInfo(&ast, node, &hover_buf)) |info| {
+            const result = types.Hover{
+                .contents = .{
+                    .kind = "markdown",
+                    .value = info,
+                },
+            };
+            try self.transport.sendResponse(id, result);
+        } else {
+            try self.transport.sendNullResponse(id);
+        }
+    }
+
+    fn handleDocumentSymbol(self: *Server, id: types.JsonRpcMessage.Id, params: std.json.Value) !void {
+        const text_doc = params.object.get("textDocument").?.object;
+        const uri = text_doc.get("uri").?.string;
+
+        const doc = self.documents.get(uri) orelse {
+            try self.transport.sendResponse(id, @as([]const types.SymbolInformation, &.{}));
+            return;
+        };
+
+        _ = doc.ast orelse {
+            try self.transport.sendResponse(id, @as([]const types.SymbolInformation, &.{}));
+            return;
+        };
+
+        var symbols: std.ArrayList(types.SymbolInformation) = .empty;
+        defer symbols.deinit(self.allocator);
+
+        // Get file index
+        const file_index = doc.file_index orelse {
+            try self.transport.sendResponse(id, @as([]const types.SymbolInformation, &.{}));
+            return;
+        };
+
+        const file = self.db.getFile(file_index);
+
+        // Add classes
+        const classes = self.db.classes.items[file.top_level_classes.offset..][0..file.top_level_classes.length];
+        for (classes) |*class| {
+            // Skip stale classes
+            if (!self.db.isClassValid(class)) continue;
+
+            const name = self.strings.toSlice(class.name);
+            const pos = self.offsetToPosition(doc.content, class.offset);
+
+            const kind: types.SymbolKind = if (class.flags.is_interface)
+                .Interface
+            else if (class.flags.is_enum)
+                .Enum
+            else
+                .Class;
+
+            try symbols.append(self.allocator, .{
+                .name = name,
+                .kind = kind,
+                .location = .{
+                    .uri = uri,
+                    .range = .{ .start = pos, .end = pos },
+                },
+            });
+
+            // Add methods
+            const methods = self.db.getMethodsSlice(class.methods);
+            for (methods) |*method| {
+                // Skip stale methods
+                if (!self.db.isMethodValid(method)) continue;
+
+                const method_name = self.strings.toSlice(method.name);
+                const method_pos = self.offsetToPosition(doc.content, method.offset);
+
+                const method_kind: types.SymbolKind = if (method.flags.is_constructor)
+                    .Constructor
+                else
+                    .Method;
+
+                try symbols.append(self.allocator, .{
+                    .name = method_name,
+                    .kind = method_kind,
+                    .location = .{
+                        .uri = uri,
+                        .range = .{ .start = method_pos, .end = method_pos },
+                    },
+                    .containerName = name,
+                });
+            }
+
+            // Add fields
+            const fields = self.db.getFieldsSlice(class.fields);
+            for (fields) |*field| {
+                // Skip stale fields
+                if (!self.db.isFieldValid(field)) continue;
+
+                const field_name = self.strings.toSlice(field.name);
+                const field_pos = self.offsetToPosition(doc.content, field.offset);
+
+                try symbols.append(self.allocator, .{
+                    .name = field_name,
+                    .kind = .Field,
+                    .location = .{
+                        .uri = uri,
+                        .range = .{ .start = field_pos, .end = field_pos },
+                    },
+                    .containerName = name,
+                });
+            }
+        }
+
+        try self.transport.sendResponse(id, symbols.items);
+    }
+
+    fn handleWorkspaceSymbol(self: *Server, id: types.JsonRpcMessage.Id, params: std.json.Value) !void {
+        const query = if (params.object.get("query")) |q| q.string else "";
+
+        var symbols: std.ArrayList(types.SymbolInformation) = .empty;
+        defer symbols.deinit(self.allocator);
+
+        // Search all classes
+        for (self.db.classes.items) |*class| {
+            // Skip stale classes
+            if (!self.db.isClassValid(class)) continue;
+
+            const class_name = self.strings.toSlice(class.name);
+
+            // Filter by query (case-insensitive substring match)
+            if (query.len == 0 or containsIgnoreCase(class_name, query)) {
+                const file = self.db.getFile(class.file);
+                const file_uri = self.strings.toSlice(file.path);
+
+                // Get position from offset (use first open document or default to 0,0)
+                const pos = if (self.documents.get(file_uri)) |doc|
+                    self.offsetToPosition(doc.content, class.offset)
+                else
+                    types.Position{ .line = 0, .character = 0 };
+
+                const kind: types.SymbolKind = if (class.flags.is_interface)
+                    .Interface
+                else if (class.flags.is_enum)
+                    .Enum
+                else
+                    .Class;
+
+                try symbols.append(self.allocator, .{
+                    .name = class_name,
+                    .kind = kind,
+                    .location = .{
+                        .uri = file_uri,
+                        .range = .{ .start = pos, .end = pos },
+                    },
+                });
+            }
+        }
+
+        // Search all methods
+        for (self.db.methods.items) |*method| {
+            // Skip stale methods
+            if (!self.db.isMethodValid(method)) continue;
+
+            const method_name = self.strings.toSlice(method.name);
+
+            if (query.len == 0 or containsIgnoreCase(method_name, query)) {
+                const class = self.db.getClass(method.class);
+                const class_name = self.strings.toSlice(class.name);
+                const file = self.db.getFile(class.file);
+                const file_uri = self.strings.toSlice(file.path);
+
+                const pos = if (self.documents.get(file_uri)) |doc|
+                    self.offsetToPosition(doc.content, method.offset)
+                else
+                    types.Position{ .line = 0, .character = 0 };
+
+                const kind: types.SymbolKind = if (method.flags.is_constructor)
+                    .Constructor
+                else
+                    .Method;
+
+                try symbols.append(self.allocator, .{
+                    .name = method_name,
+                    .kind = kind,
+                    .location = .{
+                        .uri = file_uri,
+                        .range = .{ .start = pos, .end = pos },
+                    },
+                    .containerName = class_name,
+                });
+            }
+        }
+
+        // Search all fields
+        for (self.db.fields.items) |*field| {
+            // Skip stale fields
+            if (!self.db.isFieldValid(field)) continue;
+
+            const field_name = self.strings.toSlice(field.name);
+
+            if (query.len == 0 or containsIgnoreCase(field_name, query)) {
+                const class = self.db.getClass(field.class);
+                const class_name = self.strings.toSlice(class.name);
+                const file = self.db.getFile(class.file);
+                const file_uri = self.strings.toSlice(file.path);
+
+                const pos = if (self.documents.get(file_uri)) |doc|
+                    self.offsetToPosition(doc.content, field.offset)
+                else
+                    types.Position{ .line = 0, .character = 0 };
+
+                try symbols.append(self.allocator, .{
+                    .name = field_name,
+                    .kind = .Field,
+                    .location = .{
+                        .uri = file_uri,
+                        .range = .{ .start = pos, .end = pos },
+                    },
+                    .containerName = class_name,
+                });
+            }
+        }
+
+        try self.transport.sendResponse(id, symbols.items);
+    }
+
+    // ========================================================================
+    // Helper Functions
+    // ========================================================================
+
+    fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+        if (needle.len > haystack.len) return false;
+        if (needle.len == 0) return true;
+
+        var i: usize = 0;
+        while (i + needle.len <= haystack.len) : (i += 1) {
+            var match = true;
+            for (0..needle.len) |j| {
+                const h = std.ascii.toLower(haystack[i + j]);
+                const n = std.ascii.toLower(needle[j]);
+                if (h != n) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) return true;
+        }
+        return false;
+    }
+
+    fn parseDocument(self: *Server, doc: *Document, uri: []const u8) !void {
+        // Get path handle for URI
+        const path_handle = try self.strings.put(uri);
+
+        // Check if this file was previously indexed
+        if (self.db.findFileByPath(path_handle)) |existing_file| {
+            // Invalidate old data from this file before re-extracting
+            self.db.invalidateFile(existing_file);
+        }
+
+        // Parse
+        var ast = try Parser.parse(doc.content, &self.strings, self.allocator, uri);
+        errdefer ast.deinit();
+
+        // Extract (new entities will have the current generation)
+        const file_index = try Extractor.extract(&self.db, &ast, self.allocator, path_handle, 0);
+
+        // Resolve references for this file
+        try Resolver.resolveForFile(&self.db, self.allocator, file_index);
+
+        doc.ast = ast;
+        doc.file_index = file_index;
+    }
+
+    fn publishDiagnostics(self: *Server, uri: []const u8, doc: *const Document) !void {
+        var diagnostics: std.ArrayList(types.Diagnostic) = .empty;
+        defer diagnostics.deinit(self.allocator);
+
+        if (doc.ast) |ast| {
+            for (ast.parse_errors.items) |err| {
+                const pos = self.offsetToPosition(doc.content, err.offset);
+                const end_pos = self.offsetToPosition(doc.content, err.offset + err.length);
+
+                try diagnostics.append(self.allocator, .{
+                    .range = .{ .start = pos, .end = end_pos },
+                    .severity = .Error,
+                    .source = "java-lsp",
+                    .message = @tagName(err.msg),
+                });
+            }
+        }
+
+        try self.transport.sendNotification("textDocument/publishDiagnostics", types.PublishDiagnosticsParams{
+            .uri = uri,
+            .diagnostics = diagnostics.items,
+        });
+    }
+
+    fn findDefinitionForNode(self: *Server, ast: *const Ast, node: Ast.NodeIndex, file_index: ?Db.File.Index) ?Resolver.Definition {
+        const tag = ast.getTag(node);
+        const name = ast.getText(node);
+
+        // Check if it's a method call
+        if (tag == .MethodCall or tag == .FunctionCall) {
+            // First try to find method in the same file
+            if (file_index) |fi| {
+                for (self.db.methods.items, 0..) |*method, i| {
+                    // Skip stale methods
+                    if (!self.db.isMethodValid(method)) continue;
+
+                    if (method.name.x == name.x) {
+                        const class = self.db.getClass(method.class);
+                        if (class.file == fi) {
+                            return .{ .method = @enumFromInt(i) };
+                        }
+                    }
+                }
+            }
+            // Fall back to any matching method
+            for (self.db.methods.items, 0..) |*method, i| {
+                // Skip stale methods
+                if (!self.db.isMethodValid(method)) continue;
+
+                if (method.name.x == name.x) {
+                    return .{ .method = @enumFromInt(i) };
+                }
+            }
+        }
+
+        // Check if it's a type reference
+        if (tag == .Type or tag == .GenericType) {
+            // First try import resolution if we have file context
+            if (file_index) |fi| {
+                const scope = Resolver.ImportScope.init(&self.db, fi);
+                if (scope.resolve(name)) |class_idx| {
+                    // ImportScope.resolve already filters stale via findClassInPackage
+                    return .{ .class = class_idx };
+                }
+            }
+            // Fall back to any matching class
+            for (self.db.classes.items, 0..) |*class, i| {
+                // Skip stale classes
+                if (!self.db.isClassValid(class)) continue;
+
+                if (class.name.x == name.x) {
+                    return .{ .class = @enumFromInt(i) };
+                }
+            }
+        }
+
+        // Check if it's an identifier that might be a field
+        if (tag == .Identifier or tag == .FieldAccess) {
+            // First try to find field in the same file
+            if (file_index) |fi| {
+                for (self.db.fields.items, 0..) |*field, i| {
+                    // Skip stale fields
+                    if (!self.db.isFieldValid(field)) continue;
+
+                    if (field.name.x == name.x) {
+                        const class = self.db.getClass(field.class);
+                        if (class.file == fi) {
+                            return .{ .field = @enumFromInt(i) };
+                        }
+                    }
+                }
+            }
+            // Fall back to any matching field
+            for (self.db.fields.items, 0..) |*field, i| {
+                // Skip stale fields
+                if (!self.db.isFieldValid(field)) continue;
+
+                if (field.name.x == name.x) {
+                    return .{ .field = @enumFromInt(i) };
+                }
+            }
+        }
+
+        return null;
+    }
+
+    fn getHoverInfo(self: *Server, ast: *const Ast, node: Ast.NodeIndex, buf: []u8) ?[]const u8 {
+        const name_handle = ast.getText(node);
+
+        // Find matching method
+        for (self.db.methods.items) |*method| {
+            // Skip stale methods
+            if (!self.db.isMethodValid(method)) continue;
+
+            if (method.name.x == name_handle.x) {
+                const class = self.db.getClass(method.class);
+                const class_name = self.strings.toSlice(class.name);
+                const method_name = self.strings.toSlice(method.name);
+
+                // Build method signature
+                const visibility = switch (method.visibility) {
+                    .public => "public ",
+                    .private => "private ",
+                    .protected => "protected ",
+                    .package_private => "",
+                };
+
+                const static_str: []const u8 = if (method.flags.is_static) "static " else "";
+                const abstract_str: []const u8 = if (method.flags.is_abstract) "abstract " else "";
+
+                // Get return type if available
+                const return_type = if (method.return_type) |rt|
+                    self.strings.toSlice(self.db.type_refs.items[@intFromEnum(rt)].name)
+                else
+                    "void";
+
+                return std.fmt.bufPrint(buf, "```java\n{s}{s}{s}{s} {s}.{s}()\n```", .{
+                    visibility,
+                    static_str,
+                    abstract_str,
+                    return_type,
+                    class_name,
+                    method_name,
+                }) catch return null;
+            }
+        }
+
+        // Find matching class
+        for (self.db.classes.items) |*class| {
+            // Skip stale classes
+            if (!self.db.isClassValid(class)) continue;
+
+            if (class.name.x == name_handle.x) {
+                var fqn_buf: [256]u8 = undefined;
+                const fqn = self.db.classFqn(class.*, &fqn_buf);
+
+                const kind = if (class.flags.is_interface)
+                    "interface"
+                else if (class.flags.is_enum)
+                    "enum"
+                else if (class.flags.is_record)
+                    "record"
+                else if (class.flags.is_abstract)
+                    "abstract class"
+                else
+                    "class";
+
+                const visibility = switch (class.visibility) {
+                    .public => "public ",
+                    .private => "private ",
+                    .protected => "protected ",
+                    .package_private => "",
+                };
+
+                return std.fmt.bufPrint(buf, "```java\n{s}{s} {s}\n```", .{
+                    visibility,
+                    kind,
+                    fqn,
+                }) catch return null;
+            }
+        }
+
+        // Find matching field
+        for (self.db.fields.items) |*field| {
+            // Skip stale fields
+            if (!self.db.isFieldValid(field)) continue;
+
+            if (field.name.x == name_handle.x) {
+                const class = self.db.getClass(field.class);
+                const class_name = self.strings.toSlice(class.name);
+                const field_name = self.strings.toSlice(field.name);
+                const field_type = self.strings.toSlice(self.db.type_refs.items[@intFromEnum(field.type_ref)].name);
+
+                const visibility = switch (field.visibility) {
+                    .public => "public ",
+                    .private => "private ",
+                    .protected => "protected ",
+                    .package_private => "",
+                };
+
+                const static_str: []const u8 = if (field.flags.is_static) "static " else "";
+                const final_str: []const u8 = if (field.flags.is_final) "final " else "";
+
+                return std.fmt.bufPrint(buf, "```java\n{s}{s}{s}{s} {s}.{s}\n```", .{
+                    visibility,
+                    static_str,
+                    final_str,
+                    field_type,
+                    class_name,
+                    field_name,
+                }) catch return null;
+            }
+        }
+
+        return null;
+    }
+
+    fn positionToOffset(self: *Server, content: []const u8, line: u32, character: u32) u32 {
+        _ = self;
+        var current_line: u32 = 0;
+        var offset: u32 = 0;
+
+        for (content, 0..) |c, i| {
+            if (current_line == line) {
+                const remaining = @min(character, @as(u32, @intCast(content.len - i)));
+                return offset + remaining;
+            }
+
+            if (c == '\n') {
+                current_line += 1;
+            }
+            offset += 1;
+        }
+
+        return offset;
+    }
+
+    fn offsetToPosition(self: *Server, content: []const u8, offset: u32) types.Position {
+        _ = self;
+        var line: u32 = 0;
+        var character: u32 = 0;
+
+        const end = @min(offset, @as(u32, @intCast(content.len)));
+
+        for (content[0..end]) |c| {
+            if (c == '\n') {
+                line += 1;
+                character = 0;
+            } else {
+                character += 1;
+            }
+        }
+
+        return .{ .line = line, .character = character };
+    }
+
+    fn indexWorkspace(self: *Server, root_uri: []const u8) !void {
+        // Convert URI to path
+        const path = uriToPath(root_uri) orelse return;
+
+        // Create local io context for file operations
+        var io_impl = std.Io.Threaded.init_single_threaded;
+        const io = io_impl.io();
+
+        var dir = std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true }) catch return;
+        defer dir.close(io);
+
+        var walker = dir.walk(self.allocator) catch return;
+        defer walker.deinit();
+
+        while (walker.next(io) catch null) |entry| {
+            if (entry.kind != .file) continue;
+            if (!std.mem.endsWith(u8, entry.basename, ".java")) continue;
+
+            // Read file content
+            const content: [:0]const u8 = @ptrCast(entry.dir.readFileAllocOptions(
+                io,
+                entry.basename,
+                self.allocator,
+                .unlimited,
+                .@"1",
+                0,
+            ) catch continue);
+            defer self.allocator.free(content);
+
+            // Build URI for this file
+            var uri_buf: [4096]u8 = undefined;
+            const uri = std.fmt.bufPrint(&uri_buf, "file://{s}", .{entry.path}) catch continue;
+
+            // Parse and extract
+            var ast = Parser.parse(content, &self.strings, self.allocator, uri) catch continue;
+            defer ast.deinit();
+
+            const path_handle = self.strings.put(uri) catch continue;
+            _ = Extractor.extract(&self.db, &ast, self.allocator, path_handle, 0) catch continue;
+        }
+
+        // Resolve all references
+        try Resolver.resolveAll(&self.db, self.allocator);
+
+        log.info("Indexed workspace: {} classes, {} methods", .{ self.db.classes.items.len, self.db.methods.items.len });
+    }
+
+    fn uriToPath(uri: []const u8) ?[]const u8 {
+        if (std.mem.startsWith(u8, uri, "file://")) {
+            return uri["file://".len..];
+        }
+        return null;
+    }
+};
+
+pub fn main() !void {
+    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+
+    var server = Server.init(allocator);
+    defer server.deinit();
+
+    try server.run();
+}
