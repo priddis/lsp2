@@ -11,12 +11,23 @@ const Parser = @This();
 const grammar = @import("grammar.zig");
 const assert = std.debug.assert;
 
-const ParseError = struct {
-    row: usize,
-    column: usize,
+pub const ParseError = struct {
+    offset: u32, // Byte offset in source
+    length: u16, // Length of problematic span
     msg: Message,
-    extra: []const u8,
-    const Message = enum { missing_token, missing_right_brace, missing_array_item };
+    expected: ?Tokenizer.TokenType, // What was expected (for missing token errors)
+
+    pub const Message = enum {
+        missing_token,
+        unexpected_token,
+        missing_right_brace,
+        missing_right_paren,
+        missing_semicolon,
+        missing_identifier,
+        fuel_exhausted, // Parser stuck without making progress
+        invalid_expression,
+        unclosed_block,
+    };
 };
 
 file_name: []const u8,
@@ -25,7 +36,7 @@ tokens: TokenList,
 strings: *StringTable,
 ast: Ast,
 fuel: u16, //Fuel decrements on peek, and resets on advance. The purpose is to prevent infinite loops where no progress is made.
-parse_errors: std.ArrayList(ParseError),
+parse_errors: std.ArrayListUnmanaged(ParseError),
 pub fn parse(
     buf: [:0]const u8,
     string_table: *StringTable,
@@ -34,6 +45,7 @@ pub fn parse(
 ) !Ast {
     var tokens = try Tokenizer.tokenize(buf, string_table, gpa);
     defer tokens.tokens.deinit(gpa);
+    defer tokens.errors.deinit(gpa);
     var parser: Parser = .{
         .gpa = gpa,
         .strings = string_table,
@@ -43,29 +55,41 @@ pub fn parse(
         .file_name = file_name,
         .parse_errors = .empty,
     };
+
+    // Convert tokenizer errors to parse errors
+    for (tokens.errors.items) |tok_err| {
+        const msg: ParseError.Message = switch (tok_err.msg) {
+            .unknown_character => .unexpected_token,
+            .unterminated_string, .unterminated_text_block, .unterminated_char_literal => .unexpected_token,
+        };
+        parser.parse_errors.append(gpa, .{
+            .offset = tok_err.offset,
+            .length = tok_err.length,
+            .msg = msg,
+            .expected = null,
+        }) catch {};
+    }
+
     grammar.parseFile(&parser);
+
+    // Transfer parse errors to AST
+    parser.ast.parse_errors = parser.parse_errors;
+
     return parser.ast;
 }
 
 pub fn peek(self: *Parser) Token {
     if (self.fuel == 0) {
-        var w = std.Io.Writer.Allocating.init(self.gpa);
-        self.ast.print(&w.writer) catch @panic("writer failed");
-
+        // Parser stuck without making progress - record error and force advance
         const t = self.tokens.peek();
-        std.debug.panic("Too many recursive calls without progressing. Stopped on token: {s}({s}) in file {s}\nOffset:{d}\nContext:{s} {s} {s} {s} {s} {s}\n", .{
-            @tagName(t.type),
-            self.strings.toSlice(t.str),
-            self.file_name,
-            self.tokens.peek().offset,
-            self.strings.toSlice(self.tokens.peekLeft(1).str),
-            self.strings.toSlice(t.str),
-            self.strings.toSlice(self.tokens.peekRight(1).str),
-            self.strings.toSlice(self.tokens.peekRight(2).str),
-            self.strings.toSlice(self.tokens.peekRight(3).str),
-            self.strings.toSlice(self.tokens.peekRight(4).str),
-            //w.written(),
-        });
+        self.reportError(.fuel_exhausted, null);
+
+        // Force advance to make progress and reset fuel
+        self.tokens.advance();
+        self.fuel = std.math.maxInt(u16);
+
+        // Return the token we just passed (or EOF if we hit end)
+        return t;
     }
     self.fuel -= 1;
     return self.tokens.peek();
@@ -73,8 +97,10 @@ pub fn peek(self: *Parser) Token {
 
 pub fn peekRight(self: *Parser, n: usize) Token {
     if (self.fuel == 0) {
-        const t = self.tokens.peek();
-        std.debug.panic("out of fuel {s}({s})\n", .{ @tagName(t.type), self.strings.toSlice(t.str) });
+        // Fuel exhausted during lookahead - record error and force advance
+        self.reportError(.fuel_exhausted, null);
+        self.tokens.advance();
+        self.fuel = std.math.maxInt(u16);
     }
     self.fuel -= 1;
     return self.tokens.peekRight(n);
@@ -82,8 +108,10 @@ pub fn peekRight(self: *Parser, n: usize) Token {
 
 pub fn peekLeft(self: *Parser, n: usize) Token {
     if (self.fuel == 0) {
-        const t = self.tokens.peek();
-        std.debug.panic("out of fuel {s}({s})\n", .{ @tagName(t.type), self.strings.toSlice(t.str) });
+        // Fuel exhausted during lookahead - record error and force advance
+        self.reportError(.fuel_exhausted, null);
+        self.tokens.advance();
+        self.fuel = std.math.maxInt(u16);
     }
     self.fuel -= 1;
     return self.tokens.peekLeft(n);
@@ -121,26 +149,64 @@ pub fn eof(self: *Parser) bool {
 }
 
 pub fn expectToken(self: *Parser, token_type: Tokenizer.TokenType) void {
+    if (self.peek().type == .eof) {
+        // Hit EOF unexpectedly - report appropriate error based on what we expected
+        const msg: ParseError.Message = switch (token_type) {
+            .rcurly => .unclosed_block,
+            .rparen => .missing_right_paren,
+            .semicolon => .missing_semicolon,
+            else => .missing_token,
+        };
+        self.reportError(msg, token_type);
+        // Don't advance past EOF
+        return;
+    }
     if (self.peek().type != token_type) {
-        self.reportError(.missing_token, "Missing token");
-        //std.debug.panic("Expected token {s}, was {s}", .{ @tagName(token_type), @tagName(self.peek().type) });
+        self.reportError(.missing_token, token_type);
     }
     self.advance();
-
-    return;
 }
 
-pub fn reportError(self: *Parser, msg: ParseError.Message, extra: []const u8) void {
-    _ = self;
-    _ = msg;
-    _ = extra;
-    //const token = self.peek();
-    //self.parse_errors.append(self.gpa, .{
-    //    .row = 0,
-    //    .column = token.offset,
-    //    .msg = msg,
-    //    .extra = extra,
-    //}) catch {};
+/// Like expectToken but returns whether the token was found.
+/// Does NOT advance if token is missing - caller must handle recovery.
+pub fn tryExpectToken(self: *Parser, token_type: Tokenizer.TokenType) bool {
+    if (self.peek().type == .eof) {
+        // Hit EOF unexpectedly
+        const msg: ParseError.Message = switch (token_type) {
+            .rcurly => .unclosed_block,
+            .rparen => .missing_right_paren,
+            .semicolon => .missing_semicolon,
+            else => .missing_token,
+        };
+        self.reportError(msg, token_type);
+        return false;
+    }
+    if (self.peek().type != token_type) {
+        self.reportError(.missing_token, token_type);
+        return false;
+    }
+    self.advance();
+    return true;
+}
+
+pub fn reportError(self: *Parser, msg: ParseError.Message, expected: ?Tokenizer.TokenType) void {
+    const token = self.tokens.peek();
+    self.parse_errors.append(self.gpa, .{
+        .offset = token.offset,
+        .length = @intCast(self.strings.toSlice(token.str).len),
+        .msg = msg,
+        .expected = expected,
+    }) catch {};
+}
+
+/// Report an error with a specific offset (for errors at a different position than current token)
+pub fn reportErrorAt(self: *Parser, offset: u32, length: u16, msg: ParseError.Message, expected: ?Tokenizer.TokenType) void {
+    self.parse_errors.append(self.gpa, .{
+        .offset = offset,
+        .length = length,
+        .msg = msg,
+        .expected = expected,
+    }) catch {};
 }
 
 /// Skip tokens until we reach a synchronization point (statement boundary).
@@ -211,4 +277,32 @@ pub fn closeParent(self: *Parser, parent: NodeIndex, child: NodeIndex) void {
 
 pub fn last(self: *Parser) NodeIndex {
     return self.ast.last();
+}
+
+/// Create an error node representing unparseable content at the current position.
+/// Used during error recovery when the parser can't build a valid subtree.
+pub fn addErrorNode(self: *Parser) NodeIndex {
+    const tok = self.tokens.peek();
+    self.ast.nodes.append(self.gpa, .{
+        .tag = .Error,
+        .text = tok.str,
+        .offset = tok.offset,
+    }) catch std.debug.panic("Ran out of memory. Cannot allocate error node\n", .{});
+    return self.ast.last();
+}
+
+/// Create an error node and skip tokens until reaching a sync point.
+/// Returns the index of the error node created.
+pub fn addErrorNodeAndSync(self: *Parser, comptime sync_tokens: []const Tokenizer.TokenType) NodeIndex {
+    const error_node = self.addErrorNode();
+    // Skip tokens until we reach a synchronization point
+    while (self.peek().type != .eof) {
+        for (sync_tokens) |sync_tok| {
+            if (self.peek().type == sync_tok) {
+                return error_node;
+            }
+        }
+        self.advance();
+    }
+    return error_node;
 }

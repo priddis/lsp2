@@ -1034,6 +1034,410 @@ pub const Server = struct {
         }
         return null;
     }
+
+    /// Statistics returned from benchmark indexing
+    pub const IndexStats = struct {
+        files_indexed: u32,
+        files_skipped: u32,
+        classes: u32,
+        methods: u32,
+        fields: u32,
+    };
+
+    /// Result from parsing a single file (stored for later extraction)
+    const ParsedFile = struct {
+        ast: Ast,
+        uri: []const u8,
+        local_strings: StringTable,
+
+        fn deinit(self: *ParsedFile, allocator: std.mem.Allocator) void {
+            self.ast.deinit();
+            self.local_strings.deinit();
+            allocator.free(self.uri);
+        }
+    };
+
+    /// Work item for the file queue (producer-consumer)
+    const FileWorkItem = struct {
+        content: [:0]const u8,
+        uri: []const u8,
+
+        fn deinit(self: *FileWorkItem, allocator: std.mem.Allocator) void {
+            allocator.free(self.content);
+            allocator.free(self.uri);
+        }
+    };
+
+    /// Bounded queue for file contents (producer-consumer pattern)
+    const FileQueue = struct {
+        const QUEUE_SIZE = 64; // Buffer up to 64 files
+
+        items: [QUEUE_SIZE]?FileWorkItem = [_]?FileWorkItem{null} ** QUEUE_SIZE,
+        head: usize = 0, // Next position to read from
+        tail: usize = 0, // Next position to write to
+        count: usize = 0, // Number of items in queue
+
+        mutex: std.Thread.Mutex = .{},
+        not_empty: std.Thread.Condition = .{},
+        not_full: std.Thread.Condition = .{},
+
+        done: bool = false, // Reader has finished
+
+        fn push(self: *FileQueue, item: FileWorkItem) void {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+
+            // Wait until there's space
+            while (self.count == QUEUE_SIZE) {
+                self.not_full.wait(&self.mutex);
+            }
+
+            self.items[self.tail] = item;
+            self.tail = (self.tail + 1) % QUEUE_SIZE;
+            self.count += 1;
+
+            self.not_empty.signal();
+        }
+
+        fn pop(self: *FileQueue) ?FileWorkItem {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+
+            // Wait until there's an item or we're done
+            while (self.count == 0 and !self.done) {
+                self.not_empty.wait(&self.mutex);
+            }
+
+            if (self.count == 0) return null; // Done and empty
+
+            const item = self.items[self.head];
+            self.items[self.head] = null;
+            self.head = (self.head + 1) % QUEUE_SIZE;
+            self.count -= 1;
+
+            self.not_full.signal();
+            return item;
+        }
+
+        fn setDone(self: *FileQueue) void {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            self.done = true;
+            self.not_empty.broadcast(); // Wake all waiting consumers
+        }
+    };
+
+    /// Pipelined indexing context with producer-consumer I/O
+    const PipelinedIndexContext = struct {
+        // File queue (producer writes, consumers read)
+        file_queue: *FileQueue,
+
+        // Results (protected by results_mutex)
+        results_mutex: std.Thread.Mutex,
+        parsed_files: *std.ArrayListUnmanaged(ParsedFile),
+
+        allocator: std.mem.Allocator,
+
+        // Stats (atomic)
+        files_indexed: std.atomic.Value(u32),
+        files_skipped: std.atomic.Value(u32),
+
+        /// Reader thread: reads files and pushes to queue
+        fn reader(ctx: *PipelinedIndexContext, file_paths: []const []const u8, base_path: []const u8) void {
+            var io_impl = std.Io.Threaded.init_single_threaded;
+            const io = io_impl.io();
+
+            var dir = std.Io.Dir.openDirAbsolute(io, base_path, .{}) catch {
+                ctx.file_queue.setDone();
+                return;
+            };
+            defer dir.close(io);
+
+            for (file_paths) |file_path| {
+                // Read file content
+                const content: [:0]const u8 = @ptrCast(dir.readFileAllocOptions(
+                    io,
+                    file_path,
+                    ctx.allocator,
+                    .unlimited,
+                    .@"1",
+                    0,
+                ) catch {
+                    _ = ctx.files_skipped.fetchAdd(1, .monotonic);
+                    continue;
+                });
+
+                // Build URI
+                var uri_buf: [4096]u8 = undefined;
+                const uri_slice = std.fmt.bufPrint(&uri_buf, "file://{s}/{s}", .{ base_path, file_path }) catch {
+                    ctx.allocator.free(content);
+                    _ = ctx.files_skipped.fetchAdd(1, .monotonic);
+                    continue;
+                };
+                const uri = ctx.allocator.dupe(u8, uri_slice) catch {
+                    ctx.allocator.free(content);
+                    _ = ctx.files_skipped.fetchAdd(1, .monotonic);
+                    continue;
+                };
+
+                // Push to queue (may block if queue is full)
+                ctx.file_queue.push(.{ .content = content, .uri = uri });
+            }
+
+            ctx.file_queue.setDone();
+        }
+
+        /// Parser thread: pulls from queue and parses
+        fn parser(ctx: *PipelinedIndexContext) void {
+            while (true) {
+                // Get next file from queue
+                var work_item = ctx.file_queue.pop() orelse break;
+
+                // Parse with per-thread StringTable
+                var local_strings = StringTable.init(ctx.allocator);
+                var ast = Parser.parse(work_item.content, &local_strings, ctx.allocator, work_item.uri) catch {
+                    local_strings.deinit();
+                    work_item.deinit(ctx.allocator);
+                    _ = ctx.files_skipped.fetchAdd(1, .monotonic);
+                    continue;
+                };
+
+                // Free the content (we're done with it)
+                ctx.allocator.free(work_item.content);
+
+                // Store result
+                ctx.results_mutex.lock();
+                ctx.parsed_files.append(ctx.allocator, .{
+                    .ast = ast,
+                    .uri = work_item.uri,
+                    .local_strings = local_strings,
+                }) catch {
+                    ctx.results_mutex.unlock();
+                    ast.deinit();
+                    local_strings.deinit();
+                    ctx.allocator.free(work_item.uri);
+                    _ = ctx.files_skipped.fetchAdd(1, .monotonic);
+                    continue;
+                };
+                ctx.results_mutex.unlock();
+
+                _ = ctx.files_indexed.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+
+    /// Index a directory without LSP protocol, for benchmarking.
+    /// Takes a filesystem path directly (not a URI).
+    pub fn indexWorkspaceBenchmark(self: *Server, path: []const u8, skip_resolve: bool) !IndexStats {
+        var stats = IndexStats{
+            .files_indexed = 0,
+            .files_skipped = 0,
+            .classes = 0,
+            .methods = 0,
+            .fields = 0,
+        };
+
+        // Create local io context for file operations
+        var io_impl = std.Io.Threaded.init_single_threaded;
+        const io = io_impl.io();
+
+        var dir = try std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true });
+        defer dir.close(io);
+
+        var walker = try dir.walk(self.allocator);
+        defer walker.deinit();
+
+        while (walker.next(io) catch null) |entry| {
+            if (entry.kind != .file) continue;
+            if (!std.mem.endsWith(u8, entry.basename, ".java")) continue;
+
+            // Read file content
+            const content: [:0]const u8 = @ptrCast(entry.dir.readFileAllocOptions(
+                io,
+                entry.basename,
+                self.allocator,
+                .unlimited,
+                .@"1",
+                0,
+            ) catch {
+                stats.files_skipped += 1;
+                continue;
+            });
+            defer self.allocator.free(content);
+
+            // Build URI for this file
+            var uri_buf: [4096]u8 = undefined;
+            const uri = std.fmt.bufPrint(&uri_buf, "file://{s}/{s}", .{ path, entry.path }) catch {
+                stats.files_skipped += 1;
+                continue;
+            };
+
+            // Parse and extract
+            var ast = Parser.parse(content, &self.strings, self.allocator, uri) catch {
+                stats.files_skipped += 1;
+                continue;
+            };
+            defer ast.deinit();
+
+            const path_handle = self.strings.put(uri) catch {
+                stats.files_skipped += 1;
+                continue;
+            };
+            _ = Extractor.extract(&self.db, &ast, self.allocator, path_handle, 0) catch {
+                stats.files_skipped += 1;
+                continue;
+            };
+
+            stats.files_indexed += 1;
+        }
+
+        // Resolve all references (optional)
+        if (!skip_resolve) {
+            try Resolver.resolveAll(&self.db, self.allocator);
+        }
+
+        stats.classes = @intCast(self.db.classes.items.len);
+        stats.methods = @intCast(self.db.methods.items.len);
+        stats.fields = @intCast(self.db.fields.items.len);
+
+        return stats;
+    }
+
+    /// Index a directory in parallel without LSP protocol, for benchmarking.
+    /// Uses a producer-consumer model: 1 reader thread + N parser threads.
+    pub fn indexWorkspaceBenchmarkParallel(self: *Server, path: []const u8, num_threads: u32, skip_resolve: bool) !IndexStats {
+        // Phase 1: Collect all file paths
+        var file_paths: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer {
+            for (file_paths.items) |p| self.allocator.free(p);
+            file_paths.deinit(self.allocator);
+        }
+
+        {
+            var io_impl = std.Io.Threaded.init_single_threaded;
+            const io = io_impl.io();
+
+            var dir = try std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true });
+            defer dir.close(io);
+
+            var walker = try dir.walk(self.allocator);
+            defer walker.deinit();
+
+            while (walker.next(io) catch null) |entry| {
+                if (entry.kind != .file) continue;
+                if (!std.mem.endsWith(u8, entry.basename, ".java")) continue;
+
+                const path_copy = try self.allocator.dupe(u8, entry.path);
+                try file_paths.append(self.allocator, path_copy);
+            }
+        }
+
+        std.debug.print("Found {d} Java files, using 1 reader + {d} parser threads...\n", .{ file_paths.items.len, num_threads });
+
+        // Phase 2: Create shared context for pipelined parsing
+        var file_queue: FileQueue = .{};
+        var parsed_files: std.ArrayListUnmanaged(ParsedFile) = .empty;
+        defer {
+            for (parsed_files.items) |*pf| pf.deinit(self.allocator);
+            parsed_files.deinit(self.allocator);
+        }
+
+        var ctx = PipelinedIndexContext{
+            .file_queue = &file_queue,
+            .results_mutex = .{},
+            .parsed_files = &parsed_files,
+            .allocator = self.allocator,
+            .files_indexed = std.atomic.Value(u32).init(0),
+            .files_skipped = std.atomic.Value(u32).init(0),
+        };
+
+        // Phase 3: Spawn reader thread and parser threads
+        const parser_count = @max(1, @min(num_threads, 64));
+        var parser_threads: [64]std.Thread = undefined;
+
+        // Start reader thread
+        const reader_thread = try std.Thread.spawn(.{}, PipelinedIndexContext.reader, .{ &ctx, file_paths.items, path });
+
+        // Start parser threads
+        for (0..parser_count) |i| {
+            parser_threads[i] = try std.Thread.spawn(.{}, PipelinedIndexContext.parser, .{&ctx});
+        }
+
+        // Phase 4: Wait for all threads
+        var phase_timer = std.time.Timer.start() catch unreachable;
+
+        reader_thread.join();
+        for (0..parser_count) |i| {
+            parser_threads[i].join();
+        }
+
+        const parse_time_ms = @as(f64, @floatFromInt(phase_timer.read())) / 1_000_000.0;
+        std.debug.print("Parsing complete ({d:.0}ms), extracting {d} files...\n", .{ parse_time_ms, parsed_files.items.len });
+
+        // Phase 5: Extract from parsed ASTs (serial, but fast)
+        phase_timer.reset();
+        var extract_errors: u32 = 0;
+        var remap_time_ns: u64 = 0;
+        var extract_time_ns: u64 = 0;
+
+        for (parsed_files.items) |*pf| {
+            // Re-intern the URI
+            const path_handle = self.strings.put(pf.uri) catch {
+                extract_errors += 1;
+                continue;
+            };
+
+            // Remap AST string handles from local to main StringTable
+            var remap_timer = std.time.Timer.start() catch unreachable;
+            self.remapAstStrings(&pf.ast, &pf.local_strings) catch {
+                extract_errors += 1;
+                continue;
+            };
+            remap_time_ns += remap_timer.read();
+
+            // Extract
+            var extract_timer = std.time.Timer.start() catch unreachable;
+            _ = Extractor.extract(&self.db, &pf.ast, self.allocator, path_handle, 0) catch {
+                extract_errors += 1;
+                continue;
+            };
+            extract_time_ns += extract_timer.read();
+        }
+
+        const remap_time_ms = @as(f64, @floatFromInt(remap_time_ns)) / 1_000_000.0;
+        const extract_time_ms = @as(f64, @floatFromInt(extract_time_ns)) / 1_000_000.0;
+        std.debug.print("  Remap: {d:.0}ms, Extract: {d:.0}ms\n", .{ remap_time_ms, extract_time_ms });
+
+        // Phase 6: Resolve all references (optional, parallel)
+        if (!skip_resolve) {
+            phase_timer.reset();
+            try Resolver.resolveAllParallel(&self.db, self.allocator, num_threads);
+            const resolve_time_ms = @as(f64, @floatFromInt(phase_timer.read())) / 1_000_000.0;
+            std.debug.print("Resolve ({d} threads): {d:.0}ms\n", .{ num_threads, resolve_time_ms });
+        } else {
+            std.debug.print("Resolve: skipped\n", .{});
+        }
+
+        return IndexStats{
+            .files_indexed = ctx.files_indexed.load(.monotonic) - extract_errors,
+            .files_skipped = ctx.files_skipped.load(.monotonic) + extract_errors,
+            .classes = @intCast(self.db.classes.items.len),
+            .methods = @intCast(self.db.methods.items.len),
+            .fields = @intCast(self.db.fields.items.len),
+        };
+    }
+
+    /// Remap string handles in an AST from a local StringTable to the server's main StringTable
+    fn remapAstStrings(self: *Server, ast: *Ast, local_strings: *StringTable) !void {
+        const texts = ast.nodes.items(.text);
+        for (texts) |*text| {
+            if (text.x != 0) {
+                // Get the string from local table and re-intern in main table
+                const str = local_strings.toSlice(text.*);
+                text.* = try self.strings.put(str);
+            }
+        }
+    }
 };
 
 pub fn main() !void {

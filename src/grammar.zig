@@ -213,6 +213,42 @@ fn consumeVarargs(p: *Parser) void {
     p.advance(); // third dot
 }
 
+/// Check if there's an array bracket `[` after any annotations at the current position.
+/// This is used to distinguish `Type @Anno []` (array with annotation) from
+/// `Type @Anno ... name` (varargs with annotation).
+fn hasArrayBracketAfterAnnotations(p: *Parser) bool {
+    var offset: u8 = 0;
+    while (true) {
+        const tok = p.peekRight(offset);
+        if (tok.type == .at) {
+            // Skip past annotation: @ identifier [.identifier]* [(args)]
+            offset += 1; // skip @
+            if (p.peekRight(offset).type != .identifier) return false;
+            offset += 1; // skip identifier
+            // Skip qualified name parts
+            while (p.peekRight(offset).type == .dot and p.peekRight(offset + 1).type == .identifier) {
+                offset += 2;
+            }
+            // Skip annotation arguments if present
+            if (p.peekRight(offset).type == .lparen) {
+                offset += 1; // skip (
+                var depth: u32 = 1;
+                while (depth > 0 and offset < 255) {
+                    const t = p.peekRight(offset).type;
+                    if (t == .lparen) depth += 1;
+                    if (t == .rparen) depth -= 1;
+                    if (t == .eof) return false;
+                    offset += 1;
+                }
+            }
+        } else if (tok.type == .lbracket) {
+            return true;
+        } else {
+            return false;
+        }
+    }
+}
+
 // ============================================================================
 // Error Recovery
 // ============================================================================
@@ -448,8 +484,11 @@ const Lookahead = struct {
     /// Check if ( starts a cast expression or a parenthesized expression
     fn isCast(p: *Parser) bool {
         // Look for pattern: (Type) followed by expression start
-        // A cast looks like: (int), (String), (List<String>), etc.
+        // A cast looks like: (int), (String), (List<String>), (@Anno Type), etc.
         var offset: usize = 1; // Skip (
+
+        // Skip leading type annotations: (@Anno Type)
+        offset = skipAnnotationsLookahead(p, offset);
 
         const first_tok = p.peekRight(offset);
 
@@ -501,9 +540,42 @@ const Lookahead = struct {
         };
     }
 
+    /// Skip annotations in lookahead, returning the new offset after all annotations
+    fn skipAnnotationsLookahead(p: *Parser, start_offset: usize) usize {
+        var offset = start_offset;
+        while (offset < MAX_CONTROL_FLOW_LOOKAHEAD) {
+            const tok = p.peekRight(offset);
+            if (tok.type != .at) break;
+            // Skip past annotation: @ identifier [.identifier]* [(args)]
+            offset += 1; // skip @
+            if (p.peekRight(offset).type != .identifier) break;
+            offset += 1; // skip identifier
+            // Skip qualified name parts
+            while (p.peekRight(offset).type == .dot and p.peekRight(offset + 1).type == .identifier) {
+                offset += 2;
+            }
+            // Skip annotation arguments if present
+            if (p.peekRight(offset).type == .lparen) {
+                offset += 1; // skip (
+                var depth: u32 = 1;
+                while (depth > 0 and offset < MAX_CONTROL_FLOW_LOOKAHEAD) {
+                    const t = p.peekRight(offset).type;
+                    if (t == .lparen) depth += 1;
+                    if (t == .rparen) depth -= 1;
+                    if (t == .eof) break;
+                    offset += 1;
+                }
+            }
+        }
+        return offset;
+    }
+
     /// Check if the new expression is creating an array (new Type[...])
     fn isArrayCreation(p: *Parser) bool {
         var offset: usize = 0;
+
+        // Skip leading type annotations: new @Anno Type[...]
+        offset = skipAnnotationsLookahead(p, offset);
 
         // Skip the type name
         const first_tok = p.peekRight(offset);
@@ -530,6 +602,9 @@ const Lookahead = struct {
                 break;
             }
         }
+
+        // Skip annotations before array bracket: new Object @Anno [...]
+        offset = skipAnnotationsLookahead(p, offset);
 
         // Check if next token is [ (array creation)
         return p.peekRight(offset).type == .lbracket;
@@ -678,8 +753,9 @@ fn parseAnnotation(p: *Parser) void {
     var last_tok = annotation_tok;
 
     // Handle qualified annotation names like @jdk.internal.vm.annotation.Contended
-    while (p.matchToken(.dot)) {
-        p.advance();
+    // Check ahead to ensure identifier follows dot before consuming
+    while (p.matchToken(.dot) and p.matchTokenRight(.identifier, 1)) {
+        p.advance(); // consume dot
         if (p.consumeToken(.identifier)) |ident| {
             last_tok = ident;
         } else {
@@ -783,10 +859,23 @@ fn parseAnnotationValue(p: *Parser) void {
         },
         .identifier => {
             // Handle qualified names like ElementType.METHOD or Foo.class or Foo[].class
+            // Also handle method calls like nonExistent() or Foo.bar()
             p.advance();
             while (p.matchToken(.dot) and (p.matchTokenRight(.identifier, 1) or p.matchTokenRight(.class_keyword, 1))) {
                 p.advance(); // consume dot
                 p.advance(); // consume identifier or class keyword
+            }
+            // Handle method call syntax: identifier() or Qualified.name()
+            if (p.matchToken(.lparen)) {
+                p.advance(); // consume (
+                // Skip arguments (could be nested expressions)
+                var paren_depth: u32 = 1;
+                while (paren_depth > 0 and p.peek().type != .eof) {
+                    if (p.peek().type == .lparen) paren_depth += 1;
+                    if (p.peek().type == .rparen) paren_depth -= 1;
+                    if (paren_depth > 0) p.advance();
+                }
+                p.expectToken(.rparen);
             }
             // Handle array type class literals: Obj[].class
             while (p.matchToken(.lbracket) and p.matchTokenRight(.rbracket, 1)) {
@@ -815,9 +904,16 @@ fn parseAnnotationValue(p: *Parser) void {
             // Array literal in annotation: @Foo({"a", "b"})
             p.advance();
             while (!p.matchToken(.rcurly) and p.peek().type != .eof) {
+                const before = p.peek();
                 parseAnnotationValue(p);
                 if (p.peek().type != .rcurly) {
                     _ = p.consumeToken(.comma);
+                }
+                // Progress detection
+                if (p.peek().type == before.type and p.peek().offset == before.offset) {
+                    p.reportError(.unexpected_token, null);
+                    _ = p.addErrorNode();
+                    p.advance();
                 }
             }
             p.expectToken(.rcurly);
@@ -940,6 +1036,8 @@ fn parseClassMembers(p: *Parser) void {
         parseClassMember(p);
         // If no progress was made, skip the problematic token to avoid infinite loop
         if (p.peek().type == before.type and p.peek().offset == before.offset) {
+            p.reportError(.unexpected_token, null);
+            _ = p.addErrorNode();
             p.advance();
         }
     }
@@ -949,7 +1047,14 @@ fn parseStaticInitializerBlock(p: *Parser) void {
     const lcurly_tok = p.consumeToken(.lcurly) orelse return;
     const static_init_node = p.openParent(.StaticInitializerBlock, .empty, @intCast(lcurly_tok.offset));
     while (!p.matchToken(.rcurly) and p.peek().type != .eof) {
+        const before = p.peek();
         parseStatement(p);
+        // If no progress was made, skip the problematic token to avoid infinite loop
+        if (p.peek().type == before.type and p.peek().offset == before.offset) {
+            p.reportError(.unexpected_token, null);
+            _ = p.addErrorNode();
+            p.advance();
+        }
     }
     p.expectToken(.rcurly);
     p.closeParent(static_init_node, p.last());
@@ -959,7 +1064,14 @@ fn parseInstanceInitializerBlock(p: *Parser) void {
     const lcurly_tok = p.consumeToken(.lcurly) orelse return;
     const init_node = p.openParent(.InitializerBlock, .empty, @intCast(lcurly_tok.offset));
     while (!p.matchToken(.rcurly) and p.peek().type != .eof) {
+        const before = p.peek();
         parseStatement(p);
+        // If no progress was made, skip the problematic token to avoid infinite loop
+        if (p.peek().type == before.type and p.peek().offset == before.offset) {
+            p.reportError(.unexpected_token, null);
+            _ = p.addErrorNode();
+            p.advance();
+        }
     }
     p.expectToken(.rcurly);
     p.closeParent(init_node, p.last());
@@ -1055,14 +1167,11 @@ fn parseClassMember(p: *Parser) void {
     }
 
     // Parse return type (or field type)
-    parseType(p);
-    const return_type_tag = p.ast.getTag(p.last());
+    const type_node_idx = parseType(p) orelse return;
+    const return_type_tag = p.ast.getTag(type_node_idx);
     if (return_type_tag != .Type and return_type_tag != .ArrayType and return_type_tag != .GenericType) {
         return;
     }
-
-    // Remember the index of the type node
-    const type_node_idx = p.ast.last();
 
     // Handle type annotations on array dimensions: boolean @Anno1 [] @Anno2 [] fieldName
     // Skip annotations followed by [] pairs before the identifier
@@ -1111,18 +1220,21 @@ fn parseClassMember(p: *Parser) void {
 
         parseParameterList(p);
 
-        // Handle C-style array brackets after parameter list (e.g., short getArray()[])
+        // Handle C-style array brackets after parameter list (e.g., short getArray()[] or int ret() @TA[])
         // This is an alternative syntax for declaring array return types
-        if (p.peek().type == .lbracket) {
-            while (p.peek().type == .lbracket) {
+        // Also handles annotations before array brackets: ret(Object obj) @TA[] throws
+        while (p.peek().type == .lbracket or p.peek().type == .at) {
+            if (p.matchToken(.at)) {
+                parseAnnotation(p);
+            } else if (p.matchToken(.lbracket)) {
                 p.advance();
                 p.expectToken(.rbracket);
-            }
-            // Change the return type node to ArrayType
-            const type_idx = @intFromEnum(type_node_idx);
-            const tag = p.ast.nodes.items(.tag)[type_idx];
-            if (tag == .Type or tag == .GenericType) {
-                p.ast.nodes.items(.tag)[type_idx] = .ArrayType;
+                // Change the return type node to ArrayType
+                const type_idx = @intFromEnum(type_node_idx);
+                const tag = p.ast.nodes.items(.tag)[type_idx];
+                if (tag == .Type or tag == .GenericType) {
+                    p.ast.nodes.items(.tag)[type_idx] = .ArrayType;
+                }
             }
         }
 
@@ -1240,10 +1352,15 @@ fn parseParameterList(p: *Parser) void {
         }
 
         // Parse parameter type
-        parseType(p);
-        const last_tag = p.ast.getTag(p.last());
-        if (last_tag != .Type and last_tag != .ArrayType and last_tag != .GenericType) {
+        const param_type_node = parseType(p) orelse break;
+        const param_type_tag = p.ast.getTag(param_type_node);
+        if (param_type_tag != .Type and param_type_tag != .ArrayType and param_type_tag != .GenericType) {
             break;
+        }
+
+        // Handle type annotations before varargs: Type @Annotation ... name
+        while (p.matchToken(.at)) {
+            parseAnnotation(p);
         }
 
         // Handle varargs: Type... name
@@ -1293,7 +1410,14 @@ fn parseBlock(p: *Parser) void {
     const block_node = p.openParent(.Block, block_tok.str, @intCast(block_tok.offset));
 
     while (!p.matchToken(.rcurly) and p.peek().type != .eof) {
+        const before = p.peek();
         parseStatement(p);
+        // If no progress was made, skip the problematic token to avoid infinite loop
+        if (p.peek().type == before.type and p.peek().offset == before.offset) {
+            p.reportError(.unexpected_token, null);
+            _ = p.addErrorNode();
+            p.advance();
+        }
     }
 
     p.expectToken(.rcurly);
@@ -1454,7 +1578,7 @@ fn parseEnhancedForStatement(p: *Parser, for_tok: Token) void {
     const for_node = p.openParent(.EnhancedForLoop, for_tok.str, @intCast(for_tok.offset));
 
     // Parse type
-    parseType(p);
+    _ = parseType(p);
 
     // Parse variable name
     const name_tok = p.consumeToken(.identifier) orelse {
@@ -1509,7 +1633,7 @@ fn parseInitializer(p: *Parser) void {
     if (is_declaration) {
         // Local variable declaration(s) - may have multiple comma-separated
         const stmt_node = p.openParent(.Statement, .empty, @intCast(p.peek().offset));
-        parseType(p);
+        _ = parseType(p);
 
         // Parse first variable
         var name_tok = p.consumeToken(.identifier).?;
@@ -1589,6 +1713,7 @@ fn parseSwitchStatement(p: *Parser) void {
     p.expectToken(.lcurly);
 
     while (!p.matchToken(.rcurly) and p.peek().type != .eof) {
+        const outer_before = p.peek();
         if (p.matchToken(.case_keyword)) {
             const case_tok = p.consumeToken(.case_keyword).?;
             const case_node = p.openParent(.CaseBlock, case_tok.str, @intCast(case_tok.offset));
@@ -1607,7 +1732,13 @@ fn parseSwitchStatement(p: *Parser) void {
             } else {
                 p.expectToken(.colon);
                 while (!p.matchToken(.case_keyword) and !p.matchToken(.default_keyword) and !p.matchToken(.rcurly) and p.peek().type != .eof) {
+                    const before = p.peek();
                     parseStatement(p);
+                    if (p.peek().type == before.type and p.peek().offset == before.offset) {
+                        p.reportError(.unexpected_token, null);
+                        _ = p.addErrorNode();
+                        p.advance();
+                    }
                 }
             }
 
@@ -1627,11 +1758,24 @@ fn parseSwitchStatement(p: *Parser) void {
             } else {
                 p.expectToken(.colon);
                 while (!p.matchToken(.case_keyword) and !p.matchToken(.default_keyword) and !p.matchToken(.rcurly) and p.peek().type != .eof) {
+                    const before = p.peek();
                     parseStatement(p);
+                    if (p.peek().type == before.type and p.peek().offset == before.offset) {
+                        p.reportError(.unexpected_token, null);
+                        _ = p.addErrorNode();
+                        p.advance();
+                    }
                 }
             }
             p.closeParent(default_node, p.last());
         } else {
+            // Unknown token in switch body - create error node and advance
+            p.reportError(.unexpected_token, null);
+            _ = p.addErrorNode();
+            p.advance();
+        }
+        // Outer loop progress detection
+        if (p.peek().type == outer_before.type and p.peek().offset == outer_before.offset) {
             p.advance();
         }
     }
@@ -1663,7 +1807,7 @@ fn parseTryResourceSpecification(p: *Parser) void {
 
         if (is_var_decl) {
             // Parse resource: Type name = expression
-            parseType(p);
+            _ = parseType(p);
 
             if (p.consumeToken(.identifier)) |name_tok| {
                 p.addSibling(.LocalVariableDeclaration, name_tok.str, @intCast(name_tok.offset));
@@ -1708,7 +1852,7 @@ fn parseTryStatement(p: *Parser) void {
         const catch_node = p.openParent(.CatchBlock, catch_tok.str, @intCast(catch_tok.offset));
 
         p.expectToken(.lparen);
-        parseType(p);
+        _ = parseType(p);
 
         if (p.consumeToken(.identifier)) |param_tok| {
             p.addSibling(.Parameter, param_tok.str, @intCast(param_tok.offset));
@@ -1751,11 +1895,11 @@ fn parseAssignment(p: *Parser) void {
         const expr_node = p.openParent(.Statement, .empty, @intCast(p.peek().offset));
 
         // Try to parse as type
-        parseType(p);
-
-        // This is a variable declaration
-        // Remember the type node before consuming the identifier
-        const type_node_idx = p.ast.last();
+        // Remember the type node (parseType returns the type node index)
+        const type_node_idx = parseType(p) orelse {
+            p.closeParent(expr_node, p.last());
+            return;
+        };
 
         // Parse variable name
         // var is a valid identifier
@@ -1894,7 +2038,7 @@ fn parseTypeWithoutArrayDimensions(p: *Parser) void {
     // Note: Do NOT consume array brackets here - let caller handle them
 }
 
-fn parseType(p: *Parser) void {
+fn parseType(p: *Parser) ?NodeIndex {
     var type_str: ?StringHandle = null;
     var type_offset: u32 = 0;
 
@@ -1931,7 +2075,7 @@ fn parseType(p: *Parser) void {
             }
         }
     } else {
-        return;
+        return null;
     }
 
     // Handle generic type parameters <...>
@@ -1969,22 +2113,24 @@ fn parseType(p: *Parser) void {
 
     // Handle array brackets - change Type to ArrayType if present
     // Also skip type annotations before array brackets: byte @Anno []
-    while (p.peek().type == .lbracket or p.peek().type == .at) {
+    // Only consume @ if it's followed by [ (to avoid consuming varargs annotations)
+    // Remember the type node index before any annotations are added
+    const type_node_for_array = p.ast.last();
+    while (p.peek().type == .lbracket or (p.peek().type == .at and hasArrayBracketAfterAnnotations(p))) {
         if (p.peek().type == .at) {
             parseAnnotation(p);
         } else {
             p.advance(); // consume [
             p.expectToken(.rbracket);
-            // Change the last node tag from Type/GenericType to ArrayType
-            if (p.ast.nodes.len > 0) {
-                const last_node_idx = @intFromEnum(p.ast.last());
-                const last_tag = p.ast.nodes.items(.tag)[last_node_idx];
-                if (last_tag == .Type or last_tag == .GenericType) {
-                    p.ast.nodes.items(.tag)[last_node_idx] = .ArrayType;
-                }
+            // Change the type node tag to ArrayType (not last node, which might be an annotation)
+            const type_idx = @intFromEnum(type_node_for_array);
+            const type_tag = p.ast.nodes.items(.tag)[type_idx];
+            if (type_tag == .Type or type_tag == .GenericType) {
+                p.ast.nodes.items(.tag)[type_idx] = .ArrayType;
             }
         }
     }
+    return type_node_for_array;
 }
 
 /// JLS §9.1 - Interface Declarations
@@ -2006,8 +2152,16 @@ fn parseInterfaceDeclaration(p: *Parser, mods: Modifiers) void {
     // Optional: extends clause (interfaces can extend multiple interfaces)
     if (p.consumeToken(.extends_keyword)) |extends_tok| {
         const extends_node = p.openParent(.Extends, extends_tok.str, @intCast(extends_tok.offset));
+        // Skip type annotations on interface (e.g., extends @TypeAnno Runnable)
+        while (p.matchToken(.at)) {
+            parseAnnotation(p);
+        }
         parseQualifiedNameWithGenerics(p);
         while (p.consumeToken(.comma) != null) {
+            // Skip type annotations on additional interfaces
+            while (p.matchToken(.at)) {
+                parseAnnotation(p);
+            }
             parseQualifiedNameWithGenerics(p);
         }
         p.closeParent(extends_node, p.last());
@@ -2043,6 +2197,8 @@ fn parseAnnotationDeclaration(p: *Parser, mods: Modifiers) void {
 
     // Parse annotation elements
     while (!p.matchToken(.rcurly) and p.peek().type != .eof) {
+        const before = p.peek();
+
         // Skip annotations on elements
         while (p.matchToken(.at)) {
             parseAnnotation(p);
@@ -2072,16 +2228,36 @@ fn parseAnnotationDeclaration(p: *Parser, mods: Modifiers) void {
         }
 
         // Parse type
-        if (!p.peek().isTypeOrIdentifier()) break;
-        parseType(p);
+        if (!p.peek().isTypeOrIdentifier()) {
+            // No type found - create error node and advance
+            if (p.peek().type == before.type and p.peek().offset == before.offset) {
+                p.reportError(.unexpected_token, null);
+                _ = p.addErrorNode();
+                p.advance();
+            }
+            continue;
+        }
+        _ = parseType(p);
 
         // Parse element name
-        const elem_name = p.consumeToken(.identifier) orelse break;
+        const elem_name = p.consumeToken(.identifier) orelse {
+            // No identifier found - create error node and advance
+            if (p.peek().type == before.type and p.peek().offset == before.offset) {
+                p.reportError(.missing_identifier, .identifier);
+                _ = p.addErrorNode();
+                p.advance();
+            }
+            continue;
+        };
 
         // Check for () which indicates an annotation element
         if (p.matchToken(.lparen)) {
             const elem_node = p.openParent(.AnnotationElement, elem_name.str, @intCast(elem_name.offset));
             p.advance(); // consume (
+            // Skip any content inside parentheses (malformed code may have parameters)
+            while (!p.matchToken(.rparen) and p.peek().type != .eof) {
+                p.advance();
+            }
             p.expectToken(.rparen);
 
             // Optional default value
@@ -2098,6 +2274,13 @@ fn parseAnnotationDeclaration(p: *Parser, mods: Modifiers) void {
                 parseExpression(p);
             }
             p.expectToken(.semicolon);
+        }
+
+        // Progress detection
+        if (p.peek().type == before.type and p.peek().offset == before.offset) {
+            p.reportError(.unexpected_token, null);
+            _ = p.addErrorNode();
+            p.advance();
         }
     }
 
@@ -2148,7 +2331,13 @@ fn parseEnumDeclaration(p: *Parser, mods: Modifiers) void {
             const anon_node = p.openParent(.AnonymousClass, StringHandle.empty, @intCast(p.peek().offset));
             p.advance(); // consume {
             while (!p.matchToken(.rcurly) and p.peek().type != .eof) {
+                const before_anon = p.peek();
                 parseClassMember(p);
+                if (p.peek().type == before_anon.type and p.peek().offset == before_anon.offset) {
+                    p.reportError(.unexpected_token, null);
+                    _ = p.addErrorNode();
+                    p.advance();
+                }
             }
             p.expectToken(.rcurly);
             p.closeParent(anon_node, p.last());
@@ -2162,7 +2351,13 @@ fn parseEnumDeclaration(p: *Parser, mods: Modifiers) void {
     // Optional semicolon followed by class body members
     if (p.consumeToken(.semicolon) != null) {
         while (!p.matchToken(.rcurly) and p.peek().type != .eof) {
+            const before_member = p.peek();
             parseClassMember(p);
+            if (p.peek().type == before_member.type and p.peek().offset == before_member.offset) {
+                p.reportError(.unexpected_token, null);
+                _ = p.addErrorNode();
+                p.advance();
+            }
         }
     }
     p.expectToken(.rcurly);
@@ -2197,7 +2392,7 @@ fn parseRecordDeclaration(p: *Parser, mods: Modifiers) void {
         const component_tok = p.peek();
         const component_node = p.openParent(.RecordComponent, .empty, @intCast(component_tok.offset));
 
-        parseType(p);
+        _ = parseType(p);
 
         // Handle varargs: Type... name
         if (isVarargs(p)) {
@@ -2436,6 +2631,10 @@ fn parseQualifiedNameWithGenerics(p: *Parser) void {
 
     while (p.matchToken(.dot)) {
         p.advance();
+        // Skip type annotations between dot and identifier (e.g., java.util. @Anno Comparator)
+        while (p.matchToken(.at)) {
+            parseAnnotation(p);
+        }
         if (p.consumeToken(.identifier)) |ident| {
             p.addSibling(.Identifier, ident.str, @intCast(ident.offset));
             last_offset = @intCast(ident.offset);
@@ -2488,6 +2687,13 @@ pub fn parseExpression(p: *Parser) void {
         p.addSibling(.BinaryOp, op_tok.str, @intCast(op_tok.offset));
         p.advance();
 
+        // Check for EOF after operator - incomplete expression
+        if (p.peek().type == .eof) {
+            p.reportError(.invalid_expression, null);
+            _ = p.addErrorNode();
+            return;
+        }
+
         // Parse the right operand
         parseUnaryExpr(p);
         parsePostfixExpr(p);
@@ -2498,6 +2704,13 @@ pub fn parseExpression(p: *Parser) void {
         const assign_tok = p.peek();
         p.addSibling(.Assignment, assign_tok.str, @intCast(assign_tok.offset));
         p.advance();
+
+        // Check for EOF after assignment - incomplete expression
+        if (p.peek().type == .eof) {
+            p.reportError(.invalid_expression, null);
+            _ = p.addErrorNode();
+            return;
+        }
 
         // Check if RHS is an array initializer
         if (p.choiceT(.lcurly)) |initializer_token| {
@@ -2514,8 +2727,24 @@ pub fn parseExpression(p: *Parser) void {
     if (p.matchToken(.question)) {
         p.addSibling(.TernaryOp, p.peek().str, @intCast(p.peek().offset));
         p.advance();
+
+        // Check for EOF after ?
+        if (p.peek().type == .eof) {
+            p.reportError(.invalid_expression, null);
+            _ = p.addErrorNode();
+            return;
+        }
+
         parseExpression(p); // true branch
         p.expectToken(.colon);
+
+        // Check for EOF after :
+        if (p.peek().type == .eof) {
+            p.reportError(.invalid_expression, null);
+            _ = p.addErrorNode();
+            return;
+        }
+
         parseExpression(p); // false branch
     }
 
@@ -2524,7 +2753,16 @@ pub fn parseExpression(p: *Parser) void {
         const instanceof_tok = p.peek();
         const instanceof_node = p.openParent(.InstanceofExpression, instanceof_tok.str, @intCast(instanceof_tok.offset));
         p.advance();
-        parseType(p);
+
+        // Check for EOF after instanceof
+        if (p.peek().type == .eof) {
+            p.reportError(.invalid_expression, null);
+            _ = p.addErrorNode();
+            p.closeParent(instanceof_node, p.last());
+            return;
+        }
+
+        _ = parseType(p);
         // Java 16+ pattern matching: optional binding variable after type
         _ = p.consumeToken(.identifier);
         p.closeParent(instanceof_node, p.last());
@@ -2557,11 +2795,13 @@ fn parseUnaryExpr(p: *Parser) void {
                 // Cast expression - get the type name for the CastExpression node
                 p.advance(); // consume (
                 // Get the type name for the cast expression text
-                const type_tok = p.peek();
+                // Skip leading annotations: (@Anno Type)
+                var offset: usize = 0;
+                offset = Lookahead.skipAnnotationsLookahead(p, offset);
+                const type_tok = p.peekRight(offset);
                 var type_name = type_tok.str;
                 // For primitive types, the type keyword itself is the name
                 // For reference types, we need to find the final identifier
-                var offset: usize = 0;
                 while (offset < MAX_CAST_LOOKAHEAD) {
                     const next = p.peekRight(offset);
                     if (next.type == .identifier) {
@@ -2610,13 +2850,13 @@ fn parseLambdaParameterList(p: *Parser) void {
         if (p.matchToken(.identifier) and (next_type == .identifier or next_type == .lessthan or next_type == .lbracket or next_type == .dot)) {
             // This is typed: first identifier is type (possibly generic or array), then name
             // e.g. String x, List<T> y, Object[] arr
-            parseType(p);
+            _ = parseType(p);
             if (p.consumeToken(.identifier)) |name_tok| {
                 p.addSibling(.Identifier, name_tok.str, @intCast(name_tok.offset));
             }
         } else if (isTypeKeyword(p)) {
             // Primitive type followed by identifier
-            parseType(p);
+            _ = parseType(p);
             if (p.consumeToken(.identifier)) |name_tok| {
                 p.addSibling(.Identifier, name_tok.str, @intCast(name_tok.offset));
             }
@@ -2681,7 +2921,8 @@ fn parsePrimaryExpr(p: *Parser) void {
             p.advance();
         },
         // Identifier - could be lambda, variable, or start of method call
-        .identifier => {
+        // var_keyword is included because 'var' can be used as an identifier in expressions
+        .identifier, .var_keyword => {
             // Check if this is a simple lambda: identifier ->
             if (p.peekRight(1).type == .arrow) {
                 parseLambdaExpression(p);
@@ -2870,6 +3111,11 @@ fn parseNewExpr(p: *Parser) void {
         // Parse type and emit as ArrayType
         parseTypeAsArrayType(p);
 
+        // Skip annotations on first dimension: new Object @Anno [...]
+        while (p.matchToken(.at)) {
+            parseAnnotation(p);
+        }
+
         // Now handle the array dimensions (already past the type)
         if (p.matchToken(.lbracket)) {
             p.advance(); // consume [
@@ -2878,8 +3124,13 @@ fn parseNewExpr(p: *Parser) void {
                 // new Type[] {...} - array with initializer
                 p.advance(); // consume ]
 
-                // Handle multi-dimensional: new Type[][]
-                while (p.matchToken(.lbracket)) {
+                // Handle multi-dimensional: new Type[][] or new Type @Anno [] @Anno []
+                while (true) {
+                    // Skip annotations before additional dimension brackets
+                    while (p.matchToken(.at)) {
+                        parseAnnotation(p);
+                    }
+                    if (!p.matchToken(.lbracket)) break;
                     p.advance();
                     p.expectToken(.rbracket);
                 }
@@ -2903,8 +3154,13 @@ fn parseNewExpr(p: *Parser) void {
                 parseExpression(p);
                 p.expectToken(.rbracket);
 
-                // Handle additional dimensions: new int[x][y] or new int[x][]
-                while (p.matchToken(.lbracket)) {
+                // Handle additional dimensions: new int[x][y] or new int[x] @Anno [] or new int[x] @Anno [y]
+                while (true) {
+                    // Skip annotations before additional dimension brackets
+                    while (p.matchToken(.at)) {
+                        parseAnnotation(p);
+                    }
+                    if (!p.matchToken(.lbracket)) break;
                     p.advance();
                     if (!p.matchToken(.rbracket)) {
                         parseExpression(p);
@@ -2925,7 +3181,13 @@ fn parseNewExpr(p: *Parser) void {
                 const anon_node = p.openParent(.AnonymousClass, StringHandle.empty, @intCast(p.peek().offset));
                 p.advance(); // consume {
                 while (!p.matchToken(.rcurly) and p.peek().type != .eof) {
+                    const before = p.peek();
                     parseClassMember(p);
+                    if (p.peek().type == before.type and p.peek().offset == before.offset) {
+                        p.reportError(.unexpected_token, null);
+                        _ = p.addErrorNode();
+                        p.advance();
+                    }
                 }
                 p.expectToken(.rcurly);
                 p.closeParent(anon_node, p.last());
@@ -2947,6 +3209,11 @@ fn isTypeKeywordToken(tok_type: Tokenizer.TokenType) bool {
 fn parseTypeAsArrayType(p: *Parser) void {
     var type_str: ?StringHandle = null;
     var type_offset: u32 = 0;
+
+    // Skip type annotations: new @Anno Type[]
+    while (p.matchToken(.at)) {
+        parseAnnotation(p);
+    }
 
     if (isTypeKeyword(p)) {
         const tok = p.peek();

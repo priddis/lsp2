@@ -43,6 +43,11 @@ pub const StringHandle = struct {
     }
 
     pub const empty: StringHandle = .{ .x = 0 };
+
+    pub const Slice = struct {
+        offset: u32,
+        length: u32,
+    };
 };
 
 pub fn init(gpa: std.mem.Allocator) @This() {

@@ -38,6 +38,345 @@ pub fn resolveAll(db: *Db, allocator: std.mem.Allocator) !void {
     try resolver.buildIncomingCalls();
 }
 
+/// Parallel context for resolution workers
+const ParallelResolveContext = struct {
+    db: *Db,
+
+    // Type refs partition
+    type_refs_start: usize,
+    type_refs_end: usize,
+
+    // Method calls partition
+    method_calls_start: usize,
+    method_calls_end: usize,
+
+    // Field refs partition
+    field_refs_start: usize,
+    field_refs_end: usize,
+
+    fn resolveTypeRefsWorker(ctx: *ParallelResolveContext) void {
+        const refs = ctx.db.type_refs.items[ctx.type_refs_start..ctx.type_refs_end];
+        for (refs) |*ref| {
+            if (!ctx.db.isTypeRefValid(ref)) continue;
+            if (ref.class != null) continue;
+
+            const file = ctx.db.getFile(ref.file);
+            ref.class = resolveTypeNameStatic(ctx.db, ref.name, ref.parts, file);
+        }
+    }
+
+    fn resolveMethodCallsWorker(ctx: *ParallelResolveContext) void {
+        const calls = ctx.db.method_calls.items[ctx.method_calls_start..ctx.method_calls_end];
+        for (calls) |*call| {
+            if (!ctx.db.isMethodCallValid(call)) continue;
+            if (call.callee != null) continue;
+
+            call.callee = resolveMethodCallStatic(ctx.db, call);
+        }
+    }
+
+    fn resolveFieldRefsWorker(ctx: *ParallelResolveContext) void {
+        const refs = ctx.db.field_refs.items[ctx.field_refs_start..ctx.field_refs_end];
+        for (refs) |*ref| {
+            if (!ctx.db.isFieldRefValid(ref)) continue;
+            if (ref.field != null) continue;
+
+            ref.field = resolveFieldRefStatic(ctx.db, ref);
+        }
+    }
+};
+
+/// Static version of resolveTypeName (no self parameter, for parallel use)
+fn resolveTypeNameStatic(db: *Db, name: StringHandle, parts: StringHandle.Slice, file: *const Db.File) ?Db.Class.Index {
+    const name_str = db.strings.toSlice(name);
+
+    // Check for primitive types
+    if (resolvePrimitiveStatic(name_str)) |prim| {
+        return prim;
+    }
+
+    // If we have qualified parts, try to resolve directly
+    if (parts.length > 1) {
+        return resolveQualifiedTypeStatic(db, parts);
+    }
+
+    // Simple name - use import resolution
+    return resolveSimpleNameStatic(db, name, file);
+}
+
+fn resolvePrimitiveStatic(name: []const u8) ?Db.Class.Index {
+    if (std.mem.eql(u8, name, "byte")) return .prim_byte;
+    if (std.mem.eql(u8, name, "short")) return .prim_short;
+    if (std.mem.eql(u8, name, "int")) return .prim_int;
+    if (std.mem.eql(u8, name, "long")) return .prim_long;
+    if (std.mem.eql(u8, name, "float")) return .prim_float;
+    if (std.mem.eql(u8, name, "double")) return .prim_double;
+    if (std.mem.eql(u8, name, "boolean")) return .prim_boolean;
+    if (std.mem.eql(u8, name, "char")) return .prim_char;
+    if (std.mem.eql(u8, name, "void")) return .prim_void;
+    return null;
+}
+
+fn resolveQualifiedTypeStatic(db: *Db, parts: StringHandle.Slice) ?Db.Class.Index {
+    if (parts.length == 0) return null;
+
+    const all_parts = db.package_parts.items[parts.offset..][0..parts.length];
+    if (all_parts.len == 0) return null;
+
+    const pkg_parts = all_parts[0 .. all_parts.len - 1];
+    const class_name = all_parts[all_parts.len - 1];
+
+    for (db.packages.items, 0..) |pkg, i| {
+        if (partsEqualStatic(db, pkg.parts, pkg_parts)) {
+            const pkg_index: Db.Package.Index = @enumFromInt(i);
+            return db.findClassInPackage(pkg_index, class_name);
+        }
+    }
+
+    return null;
+}
+
+fn resolveSimpleNameStatic(db: *Db, name: StringHandle, file: *const Db.File) ?Db.Class.Index {
+    const imports = db.getImportsSlice(file.imports);
+
+    // 1. Check explicit imports
+    for (imports) |imp| {
+        if (!imp.is_wildcard) {
+            if (imp.class_name) |class_name| {
+                if (class_name.x == name.x) {
+                    return db.findClassInPackage(imp.package, class_name);
+                }
+            }
+        }
+    }
+
+    // 2. Check same package
+    if (db.findClassInPackage(file.package, name)) |class| {
+        return class;
+    }
+
+    // 3. Check wildcard imports
+    for (imports) |imp| {
+        if (imp.is_wildcard) {
+            if (db.findClassInPackage(imp.package, name)) |class| {
+                return class;
+            }
+        }
+    }
+
+    // 4. Check java.lang (implicit import)
+    if (db.findClassInPackage(.java_lang, name)) |class| {
+        return class;
+    }
+
+    return null;
+}
+
+fn partsEqualStatic(db: *Db, slice: StringHandle.Slice, parts: []const StringHandle) bool {
+    const stored = db.package_parts.items[slice.offset..][0..slice.length];
+    if (stored.len != parts.len) return false;
+    for (stored, parts) |a, b| {
+        if (a.x != b.x) return false;
+    }
+    return true;
+}
+
+fn resolveMethodCallStatic(db: *Db, call: *const Db.MethodCall) ?Db.Method.Index {
+    if (call.receiver_type) |receiver| {
+        return findMethodInClassStatic(db, receiver, call.name);
+    }
+
+    const caller = db.getMethod(call.caller);
+    return findMethodInHierarchyStatic(db, caller.class, call.name);
+}
+
+fn findMethodInClassStatic(db: *Db, class_index: Db.Class.Index, name: StringHandle) ?Db.Method.Index {
+    const idx = @intFromEnum(class_index);
+    if (idx >= db.classes.items.len) return null;
+
+    const class = db.getClass(class_index);
+    const methods = db.getMethodsSlice(class.methods);
+
+    for (methods, 0..) |method, i| {
+        if (method.name.x == name.x) {
+            return @enumFromInt(class.methods.offset + i);
+        }
+    }
+
+    return null;
+}
+
+fn findMethodInHierarchyStatic(db: *Db, class_index: Db.Class.Index, name: StringHandle) ?Db.Method.Index {
+    var current: ?Db.Class.Index = class_index;
+    var depth: u32 = 0;
+    const max_depth: u32 = 100;
+
+    while (current) |cls| {
+        if (depth >= max_depth) break;
+        depth += 1;
+
+        if (findMethodInClassStatic(db, cls, name)) |method| {
+            return method;
+        }
+
+        const idx = @intFromEnum(cls);
+        if (idx >= db.classes.items.len) break;
+
+        const class = db.getClass(cls);
+        current = class.superclass;
+    }
+
+    return null;
+}
+
+fn resolveFieldRefStatic(db: *Db, ref: *const Db.FieldRef) ?Db.Field.Index {
+    const accessor = db.getMethod(ref.accessor);
+    return findFieldInHierarchyStatic(db, accessor.class, ref.name);
+}
+
+fn findFieldInClassStatic(db: *Db, class_index: Db.Class.Index, name: StringHandle) ?Db.Field.Index {
+    const idx = @intFromEnum(class_index);
+    if (idx >= db.classes.items.len) return null;
+
+    const class = db.getClass(class_index);
+    const fields = db.getFieldsSlice(class.fields);
+
+    for (fields, 0..) |field, i| {
+        if (field.name.x == name.x) {
+            return @enumFromInt(class.fields.offset + i);
+        }
+    }
+
+    return null;
+}
+
+fn findFieldInHierarchyStatic(db: *Db, class_index: Db.Class.Index, name: StringHandle) ?Db.Field.Index {
+    var current: ?Db.Class.Index = class_index;
+    var depth: u32 = 0;
+    const max_depth: u32 = 100;
+
+    while (current) |cls| {
+        if (depth >= max_depth) break;
+        depth += 1;
+
+        if (findFieldInClassStatic(db, cls, name)) |field| {
+            return field;
+        }
+
+        const idx = @intFromEnum(cls);
+        if (idx >= db.classes.items.len) break;
+
+        const class = db.getClass(cls);
+        current = class.superclass;
+    }
+
+    return null;
+}
+
+/// Resolve all references in parallel using multiple threads.
+pub fn resolveAllParallel(db: *Db, allocator: std.mem.Allocator, num_threads: u32) !void {
+    const thread_count = @max(1, @min(num_threads, 64));
+
+    // Phase 1: Parallel type resolution
+    {
+        const total = db.type_refs.items.len;
+        const chunk_size = (total + thread_count - 1) / thread_count;
+
+        var contexts: [64]ParallelResolveContext = undefined;
+        var threads: [64]std.Thread = undefined;
+        var spawned: usize = 0;
+
+        var start: usize = 0;
+        while (start < total) : (spawned += 1) {
+            const end = @min(start + chunk_size, total);
+            contexts[spawned] = .{
+                .db = db,
+                .type_refs_start = start,
+                .type_refs_end = end,
+                .method_calls_start = 0,
+                .method_calls_end = 0,
+                .field_refs_start = 0,
+                .field_refs_end = 0,
+            };
+            threads[spawned] = try std.Thread.spawn(.{}, ParallelResolveContext.resolveTypeRefsWorker, .{&contexts[spawned]});
+            start = end;
+        }
+
+        for (0..spawned) |i| {
+            threads[i].join();
+        }
+    }
+
+    // Phase 2: Parallel method call resolution
+    {
+        const total = db.method_calls.items.len;
+        const chunk_size = (total + thread_count - 1) / thread_count;
+
+        var contexts: [64]ParallelResolveContext = undefined;
+        var threads: [64]std.Thread = undefined;
+        var spawned: usize = 0;
+
+        var start: usize = 0;
+        while (start < total) : (spawned += 1) {
+            const end = @min(start + chunk_size, total);
+            contexts[spawned] = .{
+                .db = db,
+                .type_refs_start = 0,
+                .type_refs_end = 0,
+                .method_calls_start = start,
+                .method_calls_end = end,
+                .field_refs_start = 0,
+                .field_refs_end = 0,
+            };
+            threads[spawned] = try std.Thread.spawn(.{}, ParallelResolveContext.resolveMethodCallsWorker, .{&contexts[spawned]});
+            start = end;
+        }
+
+        for (0..spawned) |i| {
+            threads[i].join();
+        }
+    }
+
+    // Phase 3: Parallel field reference resolution
+    {
+        const total = db.field_refs.items.len;
+        const chunk_size = (total + thread_count - 1) / thread_count;
+
+        var contexts: [64]ParallelResolveContext = undefined;
+        var threads: [64]std.Thread = undefined;
+        var spawned: usize = 0;
+
+        var start: usize = 0;
+        while (start < total) : (spawned += 1) {
+            const end = @min(start + chunk_size, total);
+            contexts[spawned] = .{
+                .db = db,
+                .type_refs_start = 0,
+                .type_refs_end = 0,
+                .method_calls_start = 0,
+                .method_calls_end = 0,
+                .field_refs_start = start,
+                .field_refs_end = end,
+            };
+            threads[spawned] = try std.Thread.spawn(.{}, ParallelResolveContext.resolveFieldRefsWorker, .{&contexts[spawned]});
+            start = end;
+        }
+
+        for (0..spawned) |i| {
+            threads[i].join();
+        }
+    }
+
+    // Phase 4: Build incoming call lists (serial - needs aggregation)
+    var resolver = Resolver{
+        .db = db,
+        .allocator = allocator,
+        .incoming_calls_builder = .{},
+    };
+    defer resolver.deinit();
+    try resolver.buildIncomingCalls();
+}
+
 /// Resolve references for a single file (for incremental updates).
 pub fn resolveForFile(db: *Db, allocator: std.mem.Allocator, file_index: Db.File.Index) !void {
     var resolver = Resolver{

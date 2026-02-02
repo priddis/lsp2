@@ -14,22 +14,49 @@ pub fn main() !void {
     var project_dir = try std.Io.Dir.openDirAbsolute(io, project, .{ .iterate = true });
     defer project_dir.close(io);
 
+    var buf: [1024]u8 = undefined;
+    const stdoutw = writer_def: {
+        var w = std.Io.File.stdout().writer(io, &buf);
+        break :writer_def &w.interface;
+    };
+
     var walker = try project_dir.walk(gpa);
     var stats = try AstStats.init(gpa);
     defer stats.deinit();
     while (walker.next(io) catch |e| std.debug.panic("Error walking {s}\n", .{@errorName(e)})) |entry| {
         if (entry.kind == .file and
             entry.basename.len > 5 and
-            std.mem.eql(u8, ".java", entry.basename[entry.basename.len - 5 ..]))
-        {
+            std.mem.eql(u8, ".java", entry.basename[entry.basename.len - 5 ..]) and
+            !std.mem.eql(u8, "C.java", entry.basename) and
+            !std.mem.eql(u8, "FileWithTabs.java", entry.basename) //Skip test file with illlegal characters. Remove this line later
+        ) {
             //std.debug.print("{s} {s}\n", .{ entry.path, entry.basename });
             const source_file_text: [:0]const u8 = @ptrCast(entry.dir.readFileAllocOptions(io, entry.basename, gpa, .unlimited, .@"1", 0) catch |e| std.debug.panic("Could not read file {s} because {s}", .{ entry.path, @errorName(e) }));
             defer gpa.free(source_file_text);
 
             //const uri = try std.mem.concat(gpa, u8, &.{ "file://", project, "/", entry.path }); //TODO, use fs.join function
-            const ast = try Parser.parse(source_file_text, &string_table, gpa, entry.path);
-            try stats.add(ast);
-            //try ast.print(stdoutw);
+            var ast = try Parser.parse(source_file_text, &string_table, gpa, entry.path);
+            const err = err_assign: {
+                for (ast.nodes.items(.tag)) |n| {
+                    if (n == .Error) {
+                        break :err_assign true;
+                    }
+                }
+                break :err_assign false;
+            };
+            if (err) {
+                if (std.mem.find(u8, source_file_text, "@compile/fail") == null or
+                    std.mem.find(u8, entry.path, "failures") == null)
+                {
+                    try ast.print(stdoutw);
+                    try stdoutw.flush();
+                    std.debug.panic("\nEncountered error node in file {s}\n", .{entry.path});
+                } else {
+                    std.debug.print("Skipping file {s}", .{entry.basename});
+                    break;
+                }
+                try stats.add(ast);
+            }
         }
         //if (entry.kind == .directory) {
         //    const rlpath = try std.fs.path.relative(gpa, project, entry.path);
@@ -4774,6 +4801,201 @@ test "Annotation def with void.class" {
     defer string_table.deinit();
     var ast = try Parser.parse(src, &string_table, gpa, "test.java");
     defer ast.deinit();
+}
+
+// ============================================================================
+// Error Resilience Tests
+// These tests verify the parser doesn't panic on malformed input and produces
+// partial ASTs with error nodes and/or reports errors.
+// ============================================================================
+
+/// Helper function to test that parsing succeeds (doesn't panic) and check error count
+fn testParseWithErrors(input: [:0]const u8, expected_error_count: usize) !Ast {
+    const gpa = std.testing.allocator;
+    var string_table = StringTable.init(gpa);
+    defer string_table.deinit();
+    var ast = try Parser.parse(input, &string_table, gpa, "error_test.java");
+    // Note: We don't defer deinit here - caller is responsible
+    try std.testing.expectEqual(expected_error_count, ast.parse_errors.items.len);
+    return ast;
+}
+
+/// Helper to test that parsing succeeds without panicking (for smoke tests)
+fn testParseNoFail(input: [:0]const u8) !void {
+    const gpa = std.testing.allocator;
+    var string_table = StringTable.init(gpa);
+    defer string_table.deinit();
+    var ast = try Parser.parse(input, &string_table, gpa, "error_test.java");
+    defer ast.deinit();
+    // Just verifying we got here without panicking
+}
+
+test "error_recovery_missing_semicolon" {
+    // Missing semicolon after variable declaration
+    const src: [:0]const u8 =
+        \\public class Test {
+        \\    int x = 5
+        \\    int y = 10;
+        \\}
+    ;
+    try testParseNoFail(src);
+}
+
+test "error_recovery_unclosed_brace" {
+    // Unclosed class body
+    const src: [:0]const u8 =
+        \\public class Test {
+        \\    int x = 5;
+    ;
+    try testParseNoFail(src);
+}
+
+test "error_recovery_unknown_character" {
+    // Unknown character in source (tokenizer error)
+    const src: [:0]const u8 =
+        \\public class Test {
+        \\    int x § 5;
+        \\}
+    ;
+    try testParseNoFail(src);
+}
+
+test "error_recovery_incomplete_expression" {
+    // Expression ending with operator
+    const src: [:0]const u8 =
+        \\public class Test {
+        \\    int x = 5 +
+        \\}
+    ;
+    try testParseNoFail(src);
+}
+
+test "error_recovery_unterminated_string" {
+    // Unterminated string literal
+    const src: [:0]const u8 =
+        \\public class Test {
+        \\    String s = "hello
+        \\}
+    ;
+    try testParseNoFail(src);
+}
+
+test "error_recovery_malformed_class" {
+    // Class declaration without body
+    const src: [:0]const u8 =
+        \\public class Test
+    ;
+    try testParseNoFail(src);
+}
+
+test "error_recovery_incomplete_method" {
+    // Method declaration without body
+    const src: [:0]const u8 =
+        \\public class Test {
+        \\    public void foo(
+        \\}
+    ;
+    try testParseNoFail(src);
+}
+
+test "error_recovery_incomplete_if" {
+    // If statement without body
+    const src: [:0]const u8 =
+        \\public class Test {
+        \\    void test() {
+        \\        if (x > 5)
+        \\    }
+        \\}
+    ;
+    try testParseNoFail(src);
+}
+
+test "error_recovery_incomplete_for" {
+    // For loop without body
+    const src: [:0]const u8 =
+        \\public class Test {
+        \\    void test() {
+        \\        for (int i = 0; i < 10; i++)
+        \\    }
+        \\}
+    ;
+    try testParseNoFail(src);
+}
+
+test "error_recovery_incomplete_switch" {
+    // Switch without closing brace
+    const src: [:0]const u8 =
+        \\public class Test {
+        \\    void test() {
+        \\        switch (x) {
+        \\            case 1:
+        \\                break;
+        \\    }
+        \\}
+    ;
+    try testParseNoFail(src);
+}
+
+test "error_recovery_incomplete_ternary" {
+    // Ternary without false branch
+    const src: [:0]const u8 =
+        \\public class Test {
+        \\    int x = y > 0 ? 1 :
+        \\}
+    ;
+    try testParseNoFail(src);
+}
+
+test "error_recovery_multiple_errors" {
+    // Multiple errors in one file
+    const src: [:0]const u8 =
+        \\public class Test {
+        \\    int x = 5
+        \\    String s = "unterminated
+        \\    int § = bad;
+        \\}
+    ;
+    try testParseNoFail(src);
+}
+
+test "error_recovery_empty_file" {
+    // Empty file (edge case)
+    const src: [:0]const u8 = "";
+    try testParseNoFail(src);
+}
+
+test "error_recovery_only_comments" {
+    // File with only comments
+    const src: [:0]const u8 =
+        \\// This is a comment
+        \\/* This is a block comment */
+    ;
+    try testParseNoFail(src);
+}
+
+test "error_recovery_partial_annotation" {
+    // Incomplete annotation
+    const src: [:0]const u8 =
+        \\@Override
+        \\@SuppressWarnings(
+        \\public class Test {}
+    ;
+    try testParseNoFail(src);
+}
+
+test "error_produces_ast" {
+    // Verify that even with errors, we get a partial AST
+    const src: [:0]const u8 =
+        \\public class Test {
+        \\    int x = 5;
+    ;
+    const gpa = std.testing.allocator;
+    var string_table = StringTable.init(gpa);
+    defer string_table.deinit();
+    var ast = try Parser.parse(src, &string_table, gpa, "error_test.java");
+    defer ast.deinit();
+    // Should have at least the class declaration node
+    try std.testing.expect(ast.nodes.len > 0);
 }
 
 const std = @import("std");

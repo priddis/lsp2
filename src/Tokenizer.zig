@@ -39,6 +39,7 @@ pub const Token = struct {
             .char_keyword,
             .short_keyword,
             .identifier,
+            .var_keyword, // var can be used as a variable name in Java
             => true,
             else => false,
         };
@@ -52,8 +53,23 @@ pub const Token = struct {
     }
 };
 
+/// Error encountered during tokenization
+pub const TokenError = struct {
+    offset: u32, // Byte offset in source
+    length: u16, // Length of problematic span
+    msg: Message,
+
+    pub const Message = enum {
+        unknown_character,
+        unterminated_string,
+        unterminated_text_block,
+        unterminated_char_literal,
+    };
+};
+
 pub const TokenList = struct {
     tokens: std.ArrayListUnmanaged(Token),
+    errors: std.ArrayListUnmanaged(TokenError),
     index: usize,
 
     pub fn next(self: *TokenList) Token {
@@ -93,6 +109,7 @@ pub const TokenList = struct {
 pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.Allocator) !TokenList {
     var i: u32 = 0;
     var tokens: std.ArrayListUnmanaged(Token) = .empty;
+    var errors: std.ArrayListUnmanaged(TokenError) = .empty;
     var next_token: Token = undefined;
     tokenize_loop: switch (State.start) {
         .start => switch (text[i]) {
@@ -222,6 +239,21 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                     }
                 }
 
+                // Check for Unicode escape starting an identifier: \uXXXX
+                if (text[i] == '\\' and i + 5 < text.len and text[i + 1] == 'u') {
+                    // Verify it's followed by hex digits
+                    const is_hex = std.ascii.isHex(text[i + 2]) and
+                        std.ascii.isHex(text[i + 3]) and
+                        std.ascii.isHex(text[i + 4]) and
+                        std.ascii.isHex(text[i + 5]);
+                    if (is_hex) {
+                        // Treat as start of identifier containing Unicode escape
+                        next_token = .{ .offset = i, .type = .identifier, .str = undefined };
+                        i += 6; // Skip \uXXXX
+                        continue :tokenize_loop .identifier_unicode;
+                    }
+                }
+
                 var token_len: u32 = 1;
                 var token_str: []const u8 = undefined;
 
@@ -302,7 +334,14 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 i += 1;
                 continue :tokenize_loop .identifier_unicode;
             },
-            else => std.debug.panic("Unknown token '{c}' '{d}' at pos {d}", .{ text[i], text[i], i }),
+            else => {
+                // Unknown character - emit error token and continue
+                const str = try string_table.put(text[i .. i + 1]);
+                try tokens.append(gpa, .{ .str = str, .offset = i, .type = .@"error" });
+                try errors.append(gpa, .{ .offset = i, .length = 1, .msg = .unknown_character });
+                i += 1;
+                continue :tokenize_loop .start;
+            },
         },
         .numeric => switch (text[i]) {
             '0'...'9', '_' => {
@@ -724,6 +763,24 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 i += 1;
                 continue :tokenize_loop .identifier_unicode;
             },
+            // Unicode escape within identifier: \uXXXX
+            '\\' => {
+                if (i + 5 < text.len and text[i + 1] == 'u' and
+                    std.ascii.isHex(text[i + 2]) and std.ascii.isHex(text[i + 3]) and
+                    std.ascii.isHex(text[i + 4]) and std.ascii.isHex(text[i + 5]))
+                {
+                    i += 6; // Skip \uXXXX
+                    continue :tokenize_loop .identifier_unicode;
+                } else {
+                    // Not a valid unicode escape, end the identifier
+                    const token_str = text[next_token.offset..i];
+                    next_token.type = Constants.get(token_str) orelse .identifier;
+                    const handle = try string_table.put(token_str);
+                    next_token.str = handle;
+                    try tokens.append(gpa, next_token);
+                    continue :tokenize_loop .start;
+                }
+            },
             0 => {
                 const token_str = text[next_token.offset..i];
                 next_token.type = Constants.get(token_str) orelse .identifier;
@@ -750,6 +807,24 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
             0x80...0xBF, 0xC0...0xDF, 0xE0...0xEF, 0xF0...0xF7 => {
                 i += 1;
                 continue :tokenize_loop .identifier_unicode;
+            },
+            // Unicode escape within identifier: \uXXXX
+            '\\' => {
+                if (i + 5 < text.len and text[i + 1] == 'u' and
+                    std.ascii.isHex(text[i + 2]) and std.ascii.isHex(text[i + 3]) and
+                    std.ascii.isHex(text[i + 4]) and std.ascii.isHex(text[i + 5]))
+                {
+                    i += 6; // Skip \uXXXX
+                    continue :tokenize_loop .identifier_unicode;
+                } else {
+                    // Not a valid unicode escape, end the identifier
+                    const token_str = text[next_token.offset..i];
+                    next_token.type = .identifier;
+                    const handle = try string_table.put(token_str);
+                    next_token.str = handle;
+                    try tokens.append(gpa, next_token);
+                    continue :tokenize_loop .start;
+                }
             },
             0 => {
                 const token_str = text[next_token.offset..i];
@@ -786,11 +861,16 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 continue :tokenize_loop .string_double;
             },
             0 => {
-                // End of file or null byte - close the string literal
+                // End of file or null byte - unterminated string literal
                 const handle = try string_table.put(text[next_token.offset..i]);
                 next_token.str = handle;
-                next_token.type = .string_literal;
+                next_token.type = .@"error";
                 try tokens.append(gpa, next_token);
+                try errors.append(gpa, .{
+                    .offset = next_token.offset,
+                    .length = @intCast(i - next_token.offset),
+                    .msg = .unterminated_string,
+                });
                 break :tokenize_loop;
             },
             else => {
@@ -816,11 +896,16 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
                 continue :tokenize_loop .string_single;
             },
             0 => {
-                // End of file or null byte - close the char literal
+                // End of file or null byte - unterminated char literal
                 const handle = try string_table.put(text[next_token.offset..i]);
                 next_token.str = handle;
-                next_token.type = .char_literal;
+                next_token.type = .@"error";
                 try tokens.append(gpa, next_token);
+                try errors.append(gpa, .{
+                    .offset = next_token.offset,
+                    .length = @intCast(i - next_token.offset),
+                    .msg = .unterminated_char_literal,
+                });
                 break :tokenize_loop;
             },
             else => {
@@ -829,9 +914,19 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
             },
         },
         .text_block => {
-            // Check for EOF
-            if (i >= text.len) {
-                std.debug.panic("Unterminated text block", .{});
+            // Check for EOF - emit error token for unterminated text block
+            if (i >= text.len or text[i] == 0) {
+                const token_str = text[next_token.offset..i];
+                const handle = try string_table.put(token_str);
+                next_token.str = handle;
+                next_token.type = .@"error";
+                try tokens.append(gpa, next_token);
+                try errors.append(gpa, .{
+                    .offset = next_token.offset,
+                    .length = @intCast(i - next_token.offset),
+                    .msg = .unterminated_text_block,
+                });
+                break :tokenize_loop;
             }
             // Look for closing """ (but not \""" which is escaped quote + two quotes)
             // We need 3+ consecutive quotes where the first is NOT escaped
@@ -869,12 +964,13 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
             continue :tokenize_loop .text_block;
         },
     }
-    return .{ .tokens = tokens, .index = 0 };
+    return .{ .tokens = tokens, .errors = errors, .index = 0 };
 }
 
 //TokenTypes are lowercase to distinguish from Ast.Tag
 pub const TokenType = enum {
     eof,
+    @"error", // Invalid/unknown token for error recovery
     identifier,
     annotation,
     number,
