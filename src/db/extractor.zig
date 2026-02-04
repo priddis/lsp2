@@ -1,7 +1,7 @@
 const std = @import("std");
-const Ast = @import("Ast.zig");
-const Db = @import("db.zig");
-const StringTable = @import("StringTable.zig");
+const Ast = @import("Ast");
+const Db = @import("Db");
+const StringTable = @import("StringTable");
 const StringHandle = StringTable.StringHandle;
 
 const Extractor = @This();
@@ -125,10 +125,6 @@ fn extractImport(self: *Extractor, node: Ast.NodeIndex, offset: u32) !void {
 
     const parts = self.parts_buffer.items;
 
-    // Check for wildcard import (last part is "*")
-    const last_part = self.db.strings.toSlice(parts[parts.len - 1]);
-    const is_wildcard = std.mem.eql(u8, last_part, "*");
-
     // Check for static import
     var is_static = false;
     var start_idx: usize = 0;
@@ -143,32 +139,17 @@ fn extractImport(self: *Extractor, node: Ast.NodeIndex, offset: u32) !void {
     const effective_parts = parts[start_idx..];
     if (effective_parts.len == 0) return;
 
-    if (is_wildcard) {
-        // Package is everything except the "*"
-        const pkg_parts = effective_parts[0 .. effective_parts.len - 1];
-        const package = try self.db.getOrCreatePackage(pkg_parts);
+    // Package is everything except the last part (class name or "*")
+    const pkg_parts = effective_parts[0 .. effective_parts.len - 1];
+    const package = try self.db.getOrCreatePackage(pkg_parts);
+    const class_name = effective_parts[effective_parts.len - 1];
 
-        _ = try self.db.addImport(.{
-            .package = package,
-            .class_name = null,
-            .is_static = is_static,
-            .is_wildcard = true,
-            .offset = offset,
-        });
-    } else {
-        // Package is everything except the last part (class name)
-        const pkg_parts = effective_parts[0 .. effective_parts.len - 1];
-        const package = try self.db.getOrCreatePackage(pkg_parts);
-        const class_name = effective_parts[effective_parts.len - 1];
-
-        _ = try self.db.addImport(.{
-            .package = package,
-            .class_name = class_name,
-            .is_static = is_static,
-            .is_wildcard = false,
-            .offset = offset,
-        });
-    }
+    _ = try self.db.addImport(.{
+        .package = package,
+        .class_name = class_name,
+        .is_static = is_static,
+        .offset = offset,
+    });
 }
 
 // ============================================================================
@@ -207,7 +188,6 @@ fn extractClass(self: *Extractor, node: Ast.NodeIndex, enclosing: ?Db.Class.Inde
     const fields_start: u32 = @intCast(self.db.fields.items.len);
     const inner_classes_start: u32 = @intCast(self.db.classes.items.len + 1); // +1 for this class
     const type_params_start: u32 = @intCast(self.db.type_params.items.len);
-    const interfaces_start: u32 = @intCast(self.db.classes.items.len);
 
     // Create class entry (will update slices later)
     const class = Db.Class{
@@ -218,7 +198,7 @@ fn extractClass(self: *Extractor, node: Ast.NodeIndex, enclosing: ?Db.Class.Inde
         .end_offset = end_offset,
         .visibility = visibility,
         .flags = flags,
-        .superclass = null,
+        .superclass = .Object,
         .interfaces = .{ .offset = 0, .length = 0 },
         .type_params = .{ .offset = 0, .length = 0 },
         .enclosing = enclosing,
@@ -259,7 +239,6 @@ fn extractClass(self: *Extractor, node: Ast.NodeIndex, enclosing: ?Db.Class.Inde
         .offset = type_params_start,
         .length = @intCast(self.db.type_params.items.len - type_params_start),
     };
-    _ = interfaces_start;
 
     return class_index;
 }
@@ -528,7 +507,7 @@ fn extractTypeRef(self: *Extractor, node: Ast.NodeIndex, context: Db.TypeRef.Con
     const parts_len: u32 = @intCast(self.parts_buffer.items.len);
 
     return self.db.addTypeRef(.{
-        .class = null, // Will be resolved later
+        .class = .unresolved, // Will be resolved later
         .name = name,
         .parts = .{ .offset = parts_start, .length = parts_len },
         .file = self.file_index,
@@ -543,23 +522,20 @@ fn extractTypeRef(self: *Extractor, node: Ast.NodeIndex, context: Db.TypeRef.Con
 // Extends/Implements Extraction
 // ============================================================================
 
-fn extractExtends(self: *Extractor, node: Ast.NodeIndex, class_index: Db.Class.Index) !void {
-    // Extract the type being extended
+fn extractExtends(self: *Extractor, node: Ast.NodeIndex, _: Db.Class.Index) !void {
+    // TODO: resolve and set class.superclass using class_index
     var child_iter = self.ast.children(node);
     while (child_iter.next()) |child| {
         const child_tag = self.ast.getTag(child);
         if (child_tag == .Type or child_tag == .GenericType) {
-            const type_ref = try self.extractTypeRef(child, .extends);
-            _ = type_ref;
-            // TODO: resolve and set class.superclass
-            _ = class_index;
+            _ = try self.extractTypeRef(child, .extends);
             break;
         }
     }
 }
 
-fn extractImplements(self: *Extractor, node: Ast.NodeIndex, class_index: Db.Class.Index) !void {
-    _ = class_index;
+fn extractImplements(self: *Extractor, node: Ast.NodeIndex, _: Db.Class.Index) !void {
+    // TODO: use class_index to link interfaces
     // Extract all implemented interfaces
     var child_iter = self.ast.children(node);
     while (child_iter.next()) |child| {
@@ -570,8 +546,8 @@ fn extractImplements(self: *Extractor, node: Ast.NodeIndex, class_index: Db.Clas
     }
 }
 
-fn extractThrows(self: *Extractor, node: Ast.NodeIndex, method_index: Db.Method.Index) !void {
-    _ = method_index;
+fn extractThrows(self: *Extractor, node: Ast.NodeIndex, _: Db.Method.Index) !void {
+    // TODO: use method_index to link thrown exceptions
     var child_iter = self.ast.children(node);
     while (child_iter.next()) |child| {
         const child_tag = self.ast.getTag(child);
@@ -623,11 +599,11 @@ fn extractMethodCall(self: *Extractor, node: Ast.NodeIndex) !void {
 
     _ = try self.db.addMethodCall(.{
         .caller = method_index,
-        .callee = null, // Will be resolved later
+        .callee = .unresolved, // Will be resolved later
         .name = name,
         .file = self.file_index,
         .offset = offset,
-        .receiver_type = null, // Will be resolved later
+        .receiver_type = .unresolved, // Will be resolved later
         .generation = self.generation,
     });
 
@@ -645,11 +621,11 @@ fn extractFieldAccess(self: *Extractor, node: Ast.NodeIndex) !void {
 
     // Check if this is a write (assignment target)
     const parent = self.ast.getParent(node);
-    const is_write = if (parent) |p| self.ast.getTag(p) == .Assignment else false;
+    const is_write = if (parent != .none) self.ast.getTag(parent) == .Assignment else false;
 
     _ = try self.db.addFieldRef(.{
         .accessor = method_index,
-        .field = null, // Will be resolved later
+        .field = .unresolved, // Will be resolved later
         .name = name,
         .file = self.file_index,
         .offset = offset,
@@ -735,7 +711,7 @@ fn collectQualifiedNameParts(self: *Extractor, node: Ast.NodeIndex) !void {
     // If no children with identifiers, use the node's own text
     if (self.parts_buffer.items.len == 0) {
         const text = self.ast.getText(node);
-        if (text.x != 0) {
+        if (text != .empty) {
             try self.parts_buffer.append(self.allocator, text);
         }
     }
@@ -904,7 +880,7 @@ fn extractFieldFlags(tag: Ast.Tag) Db.Field.Flags {
 // Tests
 // ============================================================================
 
-const Parser = @import("Parser.zig");
+const Parser = @import("Parser");
 
 test "extract simple class" {
     const source =

@@ -9,8 +9,7 @@ gpa: std.mem.Allocator,
 const IndexContext = struct {
     string_bytes: *std.ArrayListUnmanaged(u8),
 
-    pub fn eql(self: IndexContext, a: u32, b: u32) bool {
-        _ = self;
+    pub fn eql(_: IndexContext, a: u32, b: u32) bool {
         return a == b;
     }
 
@@ -30,19 +29,26 @@ const SliceAdapter = struct {
         return mem.eql(u8, a_slice, b_slice);
     }
 
-    pub fn hash(self: SliceAdapter, adapted_key: []const u8) u64 {
-        _ = self;
+    pub fn hash(_: SliceAdapter, adapted_key: []const u8) u64 {
         return std.hash_map.hashString(adapted_key);
     }
 };
-pub const StringHandle = struct {
-    x: u32,
+pub const StringHandle = enum(u32) {
+    empty = 0,
+    wildcard = 2, // "*" at index 2 (after "_\0")
+    _,
 
-    pub fn equals(self: *const StringHandle, other: ?StringHandle) bool {
-        return if (other) |o| self.x == o.x else false;
+    pub fn from(idx: u32) StringHandle {
+        return @enumFromInt(idx);
     }
 
-    pub const empty: StringHandle = .{ .x = 0 };
+    pub fn index(self: StringHandle) u32 {
+        return @intFromEnum(self);
+    }
+
+    pub fn equals(self: StringHandle, other: ?StringHandle) bool {
+        return if (other) |o| self == o else false;
+    }
 
     pub const Slice = struct {
         offset: u32,
@@ -52,8 +58,10 @@ pub const StringHandle = struct {
 
 pub fn init(gpa: std.mem.Allocator) @This() {
     var st: @This() = .{ .string_bytes = .{}, .string_table = .{}, .gpa = gpa };
-    const undefined_handle = st.put("_") catch std.debug.panic("No memory on startup!", .{});
-    std.debug.assert(undefined_handle.x == 0);
+    const empty_handle = st.put("_") catch std.debug.panic("No memory on startup!", .{});
+    std.debug.assert(empty_handle == .empty);
+    const wildcard_handle = st.put("*") catch std.debug.panic("No memory on startup!", .{});
+    std.debug.assert(wildcard_handle == .wildcard);
     return st;
 }
 
@@ -64,23 +72,23 @@ pub fn deinit(self: *@This()) void {
 
 pub fn toSlice(self: @This(), str: StringHandle) []const u8 {
     const cast: [*:0]const u8 = @ptrCast(self.string_bytes.items.ptr);
-    return mem.span(cast + str.x);
+    return mem.span(cast + str.index());
 }
 
 pub fn put(self: *@This(), string: []const u8) !StringHandle {
     if (self.get(string)) |handle| return handle;
 
     const index_context: IndexContext = .{ .string_bytes = &self.string_bytes };
-    const index: u32 = @intCast(self.string_bytes.items.len);
+    const idx: u32 = @intCast(self.string_bytes.items.len);
     try self.string_bytes.appendSlice(self.gpa, string);
     try self.string_bytes.append(self.gpa, 0);
-    try self.string_table.putContext(self.gpa, index, {}, index_context);
-    return .{ .x = index };
+    try self.string_table.putContext(self.gpa, idx, {}, index_context);
+    return StringHandle.from(idx);
 }
 
 pub fn get(self: *@This(), string: []const u8) ?StringHandle {
     // now we want to check if a string exists based on a string literal
     const slice_context: SliceAdapter = .{ .string_bytes = &self.string_bytes };
     const found_entry = self.string_table.getEntryAdapted(@as([]const u8, string), slice_context) orelse return null;
-    return .{ .x = found_entry.key_ptr.* };
+    return StringHandle.from(found_entry.key_ptr.*);
 }

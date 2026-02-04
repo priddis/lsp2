@@ -8,11 +8,11 @@
 //!   zig-out/bin/java-lsp --benchmark /path/to/java/project -j 8
 
 const std = @import("std");
-const Server = @import("lsp_server.zig").Server;
+const Server = @import("server").Server;
 
 pub fn main(init: std.process.Init) !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
+    defer std.debug.assert(gpa.deinit() == .ok);
     const allocator = gpa.allocator();
 
     // Parse command line arguments

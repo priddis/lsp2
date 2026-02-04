@@ -1,7 +1,10 @@
 pub const Ast = @This();
-pub const NodeIndex = enum(u32) { _ };
+pub const NodeIndex = enum(u32) {
+    none = std.math.maxInt(u32),
+    _,
+};
 
-const Parser = @import("Parser.zig");
+const Parser = @import("Parser");
 
 allocator: std.mem.Allocator,
 nodes: std.MultiArrayList(struct {
@@ -93,9 +96,9 @@ pub fn last(self: *Ast) NodeIndex {
 
 /// Find the parent of a node by scanning backwards to find a node whose
 /// children span includes the target node.
-pub fn getParent(self: *Ast, target: NodeIndex) ?NodeIndex {
+pub fn getParent(self: *Ast, target: NodeIndex) NodeIndex {
     const targetIdx = @intFromEnum(target);
-    if (targetIdx == 0) return null;
+    if (targetIdx == 0) return .none;
 
     var i: u32 = 0;
     while (i < targetIdx) {
@@ -117,7 +120,7 @@ pub fn getParent(self: *Ast, target: NodeIndex) ?NodeIndex {
         }
         i += 1;
     }
-    return null;
+    return .none;
 }
 
 /// Get the index of the last node in this node's subtree.
@@ -138,20 +141,21 @@ pub fn nodeContains(self: *Ast, ancestor: NodeIndex, descendant: NodeIndex) bool
     return descendantIdx <= ancestorIdx + childCount;
 }
 
-/// Get the next sibling of a node, or null if this is the last child.
-pub fn getNextSibling(self: *Ast, node: NodeIndex) ?NodeIndex {
+/// Get the next sibling of a node, or .none if this is the last child.
+pub fn getNextSibling(self: *Ast, node: NodeIndex) NodeIndex {
     const subtreeEnd = @intFromEnum(self.getSubtreeEnd(node));
     const nextIdx = subtreeEnd + 1;
 
     // Check if we're past the end of the AST
-    if (nextIdx >= self.nodes.len) return null;
+    if (nextIdx >= self.nodes.len) return .none;
 
     // Find the parent to check if nextIdx is still within parent's children
-    const parent = self.getParent(node) orelse {
+    const parent = self.getParent(node);
+    if (parent == .none) {
         // No parent means this is a top-level node
         // Next top-level node is a "sibling"
         return @enumFromInt(nextIdx);
-    };
+    }
 
     const parentIdx = @intFromEnum(parent);
     const parentChildCount = self.children_lengths.get(parent) orelse 0;
@@ -161,40 +165,37 @@ pub fn getNextSibling(self: *Ast, node: NodeIndex) ?NodeIndex {
         return @enumFromInt(nextIdx);
     }
 
-    return null;
+    return .none;
 }
 
-/// Get the previous sibling of a node, or null if this is the first child.
-pub fn getPrevSibling(self: *Ast, node: NodeIndex) ?NodeIndex {
+/// Get the previous sibling of a node, or .none if this is the first child.
+pub fn getPrevSibling(self: *Ast, node: NodeIndex) NodeIndex {
     const nodeIdx = @intFromEnum(node);
-    if (nodeIdx == 0) return null;
+    if (nodeIdx == 0) return .none;
 
-    const parent = self.getParent(node) orelse {
+    const parent = self.getParent(node);
+    if (parent == .none) {
         // No parent - find previous top-level node
         // Need to scan backwards to find a node whose subtree ends just before us
         var i: u32 = 0;
-        var lastTopLevel: ?NodeIndex = null;
         while (i < nodeIdx) {
             const subtreeEnd = @intFromEnum(self.getSubtreeEnd(@enumFromInt(i)));
             if (subtreeEnd + 1 == nodeIdx) {
                 return @enumFromInt(i);
             }
-            if (self.getParent(@enumFromInt(i)) == null) {
-                lastTopLevel = @enumFromInt(i);
-            }
             i += 1;
         }
-        return null;
-    };
+        return .none;
+    }
 
     const parentIdx = @intFromEnum(parent);
 
     // If we're the first child, no previous sibling
-    if (nodeIdx == parentIdx + 1) return null;
+    if (nodeIdx == parentIdx + 1) return .none;
 
     // Scan parent's children to find the one just before us
     var childIdx = parentIdx + 1;
-    var prevChild: ?NodeIndex = null;
+    var prevChild: NodeIndex = .none;
 
     while (childIdx < nodeIdx) {
         prevChild = @enumFromInt(childIdx);
@@ -206,12 +207,12 @@ pub fn getPrevSibling(self: *Ast, node: NodeIndex) ?NodeIndex {
 }
 
 /// Find the deepest node that contains the given source offset.
-/// Returns null if no node contains this offset.
-pub fn findNodeAtOffset(self: *const Ast, offset: u32) ?NodeIndex {
-    if (self.nodes.len == 0) return null;
+/// Returns .none if no node contains this offset.
+pub fn findNodeAtOffset(self: *const Ast, offset: u32) NodeIndex {
+    if (self.nodes.len == 0) return .none;
 
     const offsets = self.nodes.items(.offset);
-    var best: ?NodeIndex = null;
+    var best: NodeIndex = .none;
 
     // Find the last node whose offset is <= target offset
     // This works because children come after parents and have >= offsets
@@ -225,46 +226,46 @@ pub fn findNodeAtOffset(self: *const Ast, offset: u32) ?NodeIndex {
 }
 
 /// Find the nearest ancestor (including self) matching any of the given tags.
-pub fn findEnclosingOfType(self: *Ast, node: NodeIndex, tags: []const Tag) ?NodeIndex {
-    var current: ?NodeIndex = node;
+pub fn findEnclosingOfType(self: *Ast, node: NodeIndex, tags: []const Tag) NodeIndex {
+    var current: NodeIndex = node;
 
-    while (current) |curr| {
-        const nodeTag = self.getTag(curr);
+    while (current != .none) {
+        const nodeTag = self.getTag(current);
         for (tags) |tag| {
-            if (nodeTag == tag) return curr;
+            if (nodeTag == tag) return current;
         }
-        current = self.getParent(curr);
+        current = self.getParent(current);
     }
 
-    return null;
+    return .none;
 }
 
 /// Find the enclosing method of a node.
-pub fn findEnclosingMethod(self: *Ast, node: NodeIndex) ?NodeIndex {
-    var current: ?NodeIndex = node;
+pub fn findEnclosingMethod(self: *Ast, node: NodeIndex) NodeIndex {
+    var current: NodeIndex = node;
 
-    while (current) |curr| {
-        if (isMethodDecl(self.getTag(curr))) {
-            return curr;
+    while (current != .none) {
+        if (isMethodDecl(self.getTag(current))) {
+            return current;
         }
-        current = self.getParent(curr);
+        current = self.getParent(current);
     }
 
-    return null;
+    return .none;
 }
 
 /// Find the enclosing class of a node.
-pub fn findEnclosingClass(self: *Ast, node: NodeIndex) ?NodeIndex {
-    var current: ?NodeIndex = node;
+pub fn findEnclosingClass(self: *Ast, node: NodeIndex) NodeIndex {
+    var current: NodeIndex = node;
 
-    while (current) |curr| {
-        if (isClassDecl(self.getTag(curr))) {
-            return curr;
+    while (current != .none) {
+        if (isClassDecl(self.getTag(current))) {
+            return current;
         }
-        current = self.getParent(curr);
+        current = self.getParent(current);
     }
 
-    return null;
+    return .none;
 }
 
 /// Iterator over the direct children of a node.
@@ -313,19 +314,21 @@ pub fn children(self: *Ast, parent: NodeIndex) ChildIterator {
 /// Iterator that walks up the tree from a node to the root.
 pub const AncestorIterator = struct {
     ast: *Ast,
-    current: ?NodeIndex,
+    current: NodeIndex,
 
     pub fn next(self: *AncestorIterator) ?NodeIndex {
-        const curr = self.current orelse return null;
+        if (self.current == .none) return null;
+        const curr = self.current;
         self.current = self.ast.getParent(curr);
         return curr;
     }
 
     /// Skip to the next ancestor (don't return the starting node).
     pub fn nextParent(self: *AncestorIterator) ?NodeIndex {
-        if (self.current) |curr| {
-            self.current = self.ast.getParent(curr);
+        if (self.current != .none) {
+            self.current = self.ast.getParent(self.current);
         }
+        if (self.current == .none) return null;
         return self.current;
     }
 };
@@ -365,9 +368,9 @@ pub fn getChildCount(self: *Ast, node: NodeIndex) u32 {
 pub fn getDepth(self: *Ast, node: NodeIndex) u32 {
     var depth: u32 = 0;
     var current = self.getParent(node);
-    while (current) |parent| {
+    while (current != .none) {
         depth += 1;
-        current = self.getParent(parent);
+        current = self.getParent(current);
     }
     return depth;
 }
@@ -407,8 +410,8 @@ fn iterateClassMethods(
 }
 
 /// Find the parent method of a given node
-/// Returns the index of the parent method, or null if the node has no method ancestor
-fn findParentMethod(ast: *Ast, targetIdx: Ast.NodeIndex) ?Ast.NodeIndex {
+/// Returns the index of the parent method, or .none if the node has no method ancestor
+fn findParentMethod(ast: *Ast, targetIdx: Ast.NodeIndex) Ast.NodeIndex {
     const target: u32 = @intFromEnum(targetIdx);
     var idx: i64 = @intCast(target - 1);
 
@@ -425,7 +428,7 @@ fn findParentMethod(ast: *Ast, targetIdx: Ast.NodeIndex) ?Ast.NodeIndex {
         }
     }
 
-    return null;
+    return .none;
 }
 
 fn isClassDecl(tag: Ast.Tag) bool {
@@ -658,7 +661,7 @@ pub fn queryMethodDefs(self: *Ast, allocator: std.mem.Allocator) ![]MethodDef {
     return methods.toOwnedSlice();
 }
 
-const StringTable = @import("StringTable.zig");
+const StringTable = @import("StringTable");
 const StringHandle = StringTable.StringHandle;
 const std = @import("std");
 const assert = std.debug.assert;

@@ -1,6 +1,6 @@
 const std = @import("std");
-const Db = @import("db.zig");
-const StringTable = @import("StringTable.zig");
+const Db = @import("Db");
+const StringTable = @import("StringTable");
 const StringHandle = StringTable.StringHandle;
 
 const Resolver = @This();
@@ -58,10 +58,10 @@ const ParallelResolveContext = struct {
         const refs = ctx.db.type_refs.items[ctx.type_refs_start..ctx.type_refs_end];
         for (refs) |*ref| {
             if (!ctx.db.isTypeRefValid(ref)) continue;
-            if (ref.class != null) continue;
+            if (ref.class != .unresolved) continue;
 
             const file = ctx.db.getFile(ref.file);
-            ref.class = resolveTypeNameStatic(ctx.db, ref.name, ref.parts, file);
+            ref.class = resolveTypeNameStatic(ctx.db, ref.name, ref.parts, file) orelse .unresolved;
         }
     }
 
@@ -69,9 +69,9 @@ const ParallelResolveContext = struct {
         const calls = ctx.db.method_calls.items[ctx.method_calls_start..ctx.method_calls_end];
         for (calls) |*call| {
             if (!ctx.db.isMethodCallValid(call)) continue;
-            if (call.callee != null) continue;
+            if (call.callee != .unresolved) continue;
 
-            call.callee = resolveMethodCallStatic(ctx.db, call);
+            call.callee = resolveMethodCallStatic(ctx.db, call) orelse .unresolved;
         }
     }
 
@@ -79,9 +79,9 @@ const ParallelResolveContext = struct {
         const refs = ctx.db.field_refs.items[ctx.field_refs_start..ctx.field_refs_end];
         for (refs) |*ref| {
             if (!ctx.db.isFieldRefValid(ref)) continue;
-            if (ref.field != null) continue;
+            if (ref.field != .unresolved) continue;
 
-            ref.field = resolveFieldRefStatic(ctx.db, ref);
+            ref.field = resolveFieldRefStatic(ctx.db, ref) orelse .unresolved;
         }
     }
 };
@@ -141,11 +141,9 @@ fn resolveSimpleNameStatic(db: *Db, name: StringHandle, file: *const Db.File) ?D
 
     // 1. Check explicit imports
     for (imports) |imp| {
-        if (!imp.is_wildcard) {
-            if (imp.class_name) |class_name| {
-                if (class_name.x == name.x) {
-                    return db.findClassInPackage(imp.package, class_name);
-                }
+        if (!imp.isWildcard()) {
+            if (imp.class_name == name) {
+                return db.findClassInPackage(imp.package, imp.class_name);
             }
         }
     }
@@ -157,7 +155,7 @@ fn resolveSimpleNameStatic(db: *Db, name: StringHandle, file: *const Db.File) ?D
 
     // 3. Check wildcard imports
     for (imports) |imp| {
-        if (imp.is_wildcard) {
+        if (imp.isWildcard()) {
             if (db.findClassInPackage(imp.package, name)) |class| {
                 return class;
             }
@@ -176,14 +174,14 @@ fn partsEqualStatic(db: *Db, slice: StringHandle.Slice, parts: []const StringHan
     const stored = db.package_parts.items[slice.offset..][0..slice.length];
     if (stored.len != parts.len) return false;
     for (stored, parts) |a, b| {
-        if (a.x != b.x) return false;
+        if (a != b) return false;
     }
     return true;
 }
 
 fn resolveMethodCallStatic(db: *Db, call: *const Db.MethodCall) ?Db.Method.Index {
-    if (call.receiver_type) |receiver| {
-        return findMethodInClassStatic(db, receiver, call.name);
+    if (call.receiver_type != .unresolved) {
+        return findMethodInClassStatic(db, call.receiver_type, call.name);
     }
 
     const caller = db.getMethod(call.caller);
@@ -198,7 +196,7 @@ fn findMethodInClassStatic(db: *Db, class_index: Db.Class.Index, name: StringHan
     const methods = db.getMethodsSlice(class.methods);
 
     for (methods, 0..) |method, i| {
-        if (method.name.x == name.x) {
+        if (method.name == name) {
             return @enumFromInt(class.methods.offset + i);
         }
     }
@@ -207,22 +205,22 @@ fn findMethodInClassStatic(db: *Db, class_index: Db.Class.Index, name: StringHan
 }
 
 fn findMethodInHierarchyStatic(db: *Db, class_index: Db.Class.Index, name: StringHandle) ?Db.Method.Index {
-    var current: ?Db.Class.Index = class_index;
+    var current: Db.Class.Index = class_index;
     var depth: u32 = 0;
     const max_depth: u32 = 100;
 
-    while (current) |cls| {
+    while (current != .none) {
         if (depth >= max_depth) break;
         depth += 1;
 
-        if (findMethodInClassStatic(db, cls, name)) |method| {
+        if (findMethodInClassStatic(db, current, name)) |method| {
             return method;
         }
 
-        const idx = @intFromEnum(cls);
+        const idx = @intFromEnum(current);
         if (idx >= db.classes.items.len) break;
 
-        const class = db.getClass(cls);
+        const class = db.getClass(current);
         current = class.superclass;
     }
 
@@ -242,7 +240,7 @@ fn findFieldInClassStatic(db: *Db, class_index: Db.Class.Index, name: StringHand
     const fields = db.getFieldsSlice(class.fields);
 
     for (fields, 0..) |field, i| {
-        if (field.name.x == name.x) {
+        if (field.name == name) {
             return @enumFromInt(class.fields.offset + i);
         }
     }
@@ -251,22 +249,22 @@ fn findFieldInClassStatic(db: *Db, class_index: Db.Class.Index, name: StringHand
 }
 
 fn findFieldInHierarchyStatic(db: *Db, class_index: Db.Class.Index, name: StringHandle) ?Db.Field.Index {
-    var current: ?Db.Class.Index = class_index;
+    var current: Db.Class.Index = class_index;
     var depth: u32 = 0;
     const max_depth: u32 = 100;
 
-    while (current) |cls| {
+    while (current != .none) {
         if (depth >= max_depth) break;
         depth += 1;
 
-        if (findFieldInClassStatic(db, cls, name)) |field| {
+        if (findFieldInClassStatic(db, current, name)) |field| {
             return field;
         }
 
-        const idx = @intFromEnum(cls);
+        const idx = @intFromEnum(current);
         if (idx >= db.classes.items.len) break;
 
-        const class = db.getClass(cls);
+        const class = db.getClass(current);
         current = class.superclass;
     }
 
@@ -390,22 +388,22 @@ pub fn resolveForFile(db: *Db, allocator: std.mem.Allocator, file_index: Db.File
 
     // Resolve type refs in this file
     for (db.type_refs.items) |*ref| {
-        if (ref.file == file_index and ref.class == null) {
-            ref.class = resolver.resolveTypeName(ref.name, ref.parts, file);
+        if (ref.file == file_index and ref.class == .unresolved) {
+            ref.class = resolver.resolveTypeName(ref.name, ref.parts, file) orelse .unresolved;
         }
     }
 
     // Resolve method calls from methods in this file
     for (db.method_calls.items) |*call| {
-        if (call.file == file_index and call.callee == null) {
-            call.callee = resolver.resolveMethodCall(call);
+        if (call.file == file_index and call.callee == .unresolved) {
+            call.callee = resolver.resolveMethodCall(call) orelse .unresolved;
         }
     }
 
     // Resolve field refs in this file
     for (db.field_refs.items) |*ref| {
-        if (ref.file == file_index and ref.field == null) {
-            ref.field = resolver.resolveFieldRef(ref);
+        if (ref.file == file_index and ref.field == .unresolved) {
+            ref.field = resolver.resolveFieldRef(ref) orelse .unresolved;
         }
     }
 }
@@ -427,10 +425,10 @@ fn resolveTypeRefs(self: *Resolver) !void {
         // Skip stale references
         if (!self.db.isTypeRefValid(ref)) continue;
 
-        if (ref.class != null) continue; // Already resolved
+        if (ref.class != .unresolved) continue; // Already resolved
 
         const file = self.db.getFile(ref.file);
-        ref.class = self.resolveTypeName(ref.name, ref.parts, file);
+        ref.class = self.resolveTypeName(ref.name, ref.parts, file) orelse .unresolved;
     }
 }
 
@@ -451,8 +449,7 @@ fn resolveTypeName(self: *Resolver, name: StringHandle, parts: StringHandle.Slic
     return self.resolveSimpleName(name, file);
 }
 
-fn resolvePrimitive(self: *Resolver, name: []const u8) ?Db.Class.Index {
-    _ = self;
+fn resolvePrimitive(_: *Resolver, name: []const u8) ?Db.Class.Index {
     if (std.mem.eql(u8, name, "byte")) return .prim_byte;
     if (std.mem.eql(u8, name, "short")) return .prim_short;
     if (std.mem.eql(u8, name, "int")) return .prim_int;
@@ -491,11 +488,9 @@ fn resolveSimpleName(self: *Resolver, name: StringHandle, file: *const Db.File) 
 
     // 1. Check explicit imports
     for (imports) |imp| {
-        if (!imp.is_wildcard) {
-            if (imp.class_name) |class_name| {
-                if (class_name.x == name.x) {
-                    return self.db.findClassInPackage(imp.package, class_name);
-                }
+        if (!imp.isWildcard()) {
+            if (imp.class_name == name) {
+                return self.db.findClassInPackage(imp.package, imp.class_name);
             }
         }
     }
@@ -507,7 +502,7 @@ fn resolveSimpleName(self: *Resolver, name: StringHandle, file: *const Db.File) 
 
     // 3. Check wildcard imports
     for (imports) |imp| {
-        if (imp.is_wildcard) {
+        if (imp.isWildcard()) {
             if (self.db.findClassInPackage(imp.package, name)) |class| {
                 return class;
             }
@@ -526,7 +521,7 @@ fn partsEqual(self: *Resolver, slice: StringHandle.Slice, parts: []const StringH
     const stored = self.db.package_parts.items[slice.offset..][0..slice.length];
     if (stored.len != parts.len) return false;
     for (stored, parts) |a, b| {
-        if (a.x != b.x) return false;
+        if (a != b) return false;
     }
     return true;
 }
@@ -540,16 +535,16 @@ fn resolveMethodCalls(self: *Resolver) !void {
         // Skip stale references
         if (!self.db.isMethodCallValid(call)) continue;
 
-        if (call.callee != null) continue; // Already resolved
+        if (call.callee != .unresolved) continue; // Already resolved
 
-        call.callee = self.resolveMethodCall(call);
+        call.callee = self.resolveMethodCall(call) orelse .unresolved;
     }
 }
 
 fn resolveMethodCall(self: *Resolver, call: *const Db.MethodCall) ?Db.Method.Index {
     // If we have a receiver type, search that class
-    if (call.receiver_type) |receiver| {
-        return self.findMethodInClass(receiver, call.name);
+    if (call.receiver_type != .unresolved) {
+        return self.findMethodInClass(call.receiver_type, call.name);
     }
 
     // No receiver - could be:
@@ -577,7 +572,7 @@ fn findMethodInClass(self: *Resolver, class_index: Db.Class.Index, name: StringH
     const methods = self.db.getMethodsSlice(class.methods);
 
     for (methods, 0..) |method, i| {
-        if (method.name.x == name.x) {
+        if (method.name == name) {
             return @enumFromInt(class.methods.offset + i);
         }
     }
@@ -586,23 +581,23 @@ fn findMethodInClass(self: *Resolver, class_index: Db.Class.Index, name: StringH
 }
 
 fn findMethodInHierarchy(self: *Resolver, class_index: Db.Class.Index, name: StringHandle) ?Db.Method.Index {
-    var current: ?Db.Class.Index = class_index;
+    var current: Db.Class.Index = class_index;
     var depth: u32 = 0;
     const max_depth: u32 = 100; // Prevent infinite loops
 
-    while (current) |cls| {
+    while (current != .none) {
         if (depth >= max_depth) break;
         depth += 1;
 
-        if (self.findMethodInClass(cls, name)) |method| {
+        if (self.findMethodInClass(current, name)) |method| {
             return method;
         }
 
         // Move to superclass
-        const idx = @intFromEnum(cls);
+        const idx = @intFromEnum(current);
         if (idx >= self.db.classes.items.len) break;
 
-        const class = self.db.getClass(cls);
+        const class = self.db.getClass(current);
         current = class.superclass;
     }
 
@@ -618,9 +613,9 @@ fn resolveFieldRefs(self: *Resolver) !void {
         // Skip stale references
         if (!self.db.isFieldRefValid(ref)) continue;
 
-        if (ref.field != null) continue; // Already resolved
+        if (ref.field != .unresolved) continue; // Already resolved
 
-        ref.field = self.resolveFieldRef(ref);
+        ref.field = self.resolveFieldRef(ref) orelse .unresolved;
     }
 }
 
@@ -641,7 +636,7 @@ fn findFieldInClass(self: *Resolver, class_index: Db.Class.Index, name: StringHa
     const fields = self.db.getFieldsSlice(class.fields);
 
     for (fields, 0..) |field, i| {
-        if (field.name.x == name.x) {
+        if (field.name == name) {
             return @enumFromInt(class.fields.offset + i);
         }
     }
@@ -650,23 +645,23 @@ fn findFieldInClass(self: *Resolver, class_index: Db.Class.Index, name: StringHa
 }
 
 fn findFieldInHierarchy(self: *Resolver, class_index: Db.Class.Index, name: StringHandle) ?Db.Field.Index {
-    var current: ?Db.Class.Index = class_index;
+    var current: Db.Class.Index = class_index;
     var depth: u32 = 0;
     const max_depth: u32 = 100;
 
-    while (current) |cls| {
+    while (current != .none) {
         if (depth >= max_depth) break;
         depth += 1;
 
-        if (self.findFieldInClass(cls, name)) |field| {
+        if (self.findFieldInClass(current, name)) |field| {
             return field;
         }
 
         // Move to superclass
-        const idx = @intFromEnum(cls);
+        const idx = @intFromEnum(current);
         if (idx >= self.db.classes.items.len) break;
 
-        const class = self.db.getClass(cls);
+        const class = self.db.getClass(current);
         current = class.superclass;
     }
 
@@ -680,8 +675,8 @@ fn findFieldInHierarchy(self: *Resolver, class_index: Db.Class.Index, name: Stri
 fn buildIncomingCalls(self: *Resolver) !void {
     // Group calls by callee
     for (self.db.method_calls.items, 0..) |call, i| {
-        if (call.callee) |callee| {
-            const gop = try self.incoming_calls_builder.getOrPut(self.allocator, callee);
+        if (call.callee != .unresolved) {
+            const gop = try self.incoming_calls_builder.getOrPut(self.allocator, call.callee);
             if (!gop.found_existing) {
                 gop.value_ptr.* = .{};
             }
@@ -720,11 +715,9 @@ pub const ImportScope = struct {
 
         // 1. Check explicit imports
         for (imports) |imp| {
-            if (!imp.is_wildcard) {
-                if (imp.class_name) |class_name| {
-                    if (class_name.x == simple_name.x) {
-                        return self.db.findClassInPackage(imp.package, class_name);
-                    }
+            if (!imp.isWildcard()) {
+                if (imp.class_name == simple_name) {
+                    return self.db.findClassInPackage(imp.package, imp.class_name);
                 }
             }
         }
@@ -736,7 +729,7 @@ pub const ImportScope = struct {
 
         // 3. Check wildcard imports
         for (imports) |imp| {
-            if (imp.is_wildcard) {
+            if (imp.isWildcard()) {
                 if (self.db.findClassInPackage(imp.package, simple_name)) |class| {
                     return class;
                 }
@@ -779,10 +772,8 @@ pub fn findMethodReferences(db: *Db, method_index: Db.Method.Index, allocator: s
         // Skip stale references
         if (!db.isMethodCallValid(call)) continue;
 
-        if (call.callee) |callee| {
-            if (callee == method_index) {
-                try results.append(allocator, @enumFromInt(i));
-            }
+        if (call.callee == method_index) {
+            try results.append(allocator, @enumFromInt(i));
         }
     }
 
@@ -798,10 +789,8 @@ pub fn findFieldReferences(db: *Db, field_index: Db.Field.Index, allocator: std.
         // Skip stale references
         if (!db.isFieldRefValid(ref)) continue;
 
-        if (ref.field) |field| {
-            if (field == field_index) {
-                try results.append(allocator, @enumFromInt(i));
-            }
+        if (ref.field == field_index) {
+            try results.append(allocator, @enumFromInt(i));
         }
     }
 
@@ -817,10 +806,8 @@ pub fn findClassReferences(db: *Db, class_index: Db.Class.Index, allocator: std.
         // Skip stale references
         if (!db.isTypeRefValid(ref)) continue;
 
-        if (ref.class) |class| {
-            if (class == class_index) {
-                try results.append(allocator, @enumFromInt(i));
-            }
+        if (ref.class == class_index) {
+            try results.append(allocator, @enumFromInt(i));
         }
     }
 
@@ -867,8 +854,8 @@ pub fn getDefinitionLocation(db: *Db, def: Definition) struct { file: Db.File.In
 // Tests
 // ============================================================================
 
-const Parser = @import("Parser.zig");
-const Extractor = @import("extractor.zig");
+const Parser = @import("Parser");
+const Extractor = @import("extractor");
 
 test "resolve primitive types" {
     var strings = StringTable.init(std.testing.allocator);
@@ -928,7 +915,7 @@ test "resolve same package class" {
     // Check that ClassA reference in ClassB was resolved
     var resolved_count: usize = 0;
     for (db.type_refs.items) |ref| {
-        if (ref.class != null) {
+        if (ref.class != .unresolved) {
             resolved_count += 1;
         }
     }
@@ -975,7 +962,7 @@ test "resolve imported class" {
     const helper_name = strings.get("Helper").?;
     var found_helper = false;
     for (db.classes.items) |class| {
-        if (class.name.x == helper_name.x) {
+        if (class.name == helper_name) {
             found_helper = true;
             break;
         }
@@ -1011,7 +998,7 @@ test "find method references" {
     const target_name = strings.get("target").?;
     var target_method: ?Db.Method.Index = null;
     for (db.methods.items, 0..) |method, i| {
-        if (method.name.x == target_name.x) {
+        if (method.name == target_name) {
             target_method = @enumFromInt(i);
             break;
         }

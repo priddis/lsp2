@@ -1,5 +1,5 @@
 const std = @import("std");
-const StringTable = @import("StringTable.zig");
+const StringTable = @import("StringTable");
 const StringHandle = StringTable.StringHandle;
 
 const Db = @This();
@@ -91,17 +91,17 @@ pub fn invalidateFile(self: *Db, file_index: File.Index) void {
     // Also clear resolved references FROM this file so they get re-resolved
     for (self.method_calls.items) |*call| {
         if (call.file == file_index) {
-            call.callee = null; // Will be re-resolved
+            call.callee = .unresolved; // Will be re-resolved
         }
     }
     for (self.field_refs.items) |*ref| {
         if (ref.file == file_index) {
-            ref.field = null; // Will be re-resolved
+            ref.field = .unresolved; // Will be re-resolved
         }
     }
     for (self.type_refs.items) |*ref| {
         if (ref.file == file_index) {
-            ref.class = null; // Will be re-resolved
+            ref.class = .unresolved; // Will be re-resolved
         }
     }
 }
@@ -178,7 +178,7 @@ pub fn isFieldRefValid(self: *const Db, ref: *const FieldRef) bool {
 /// Find an existing file by path, returning its index if found.
 pub fn findFileByPath(self: *const Db, path: StringHandle) ?File.Index {
     for (self.files.items, 0..) |file, i| {
-        if (file.path.x == path.x) {
+        if (file.path == path) {
             return @enumFromInt(i);
         }
     }
@@ -218,7 +218,7 @@ fn partsEqual(self: *Db, slice: StringHandle.Slice, parts: []const StringHandle)
     const stored = self.getPackageParts(slice);
     if (stored.len != parts.len) return false;
     for (stored, parts) |a, b| {
-        if (a.x != b.x) return false;
+        if (a != b) return false;
     }
     return true;
 }
@@ -275,7 +275,7 @@ pub fn findClassInPackage(self: *const Db, pkg: Package.Index, name: StringHandl
     // First try the index if available
     if (self.classes_by_package.get(pkg)) |slice| {
         for (self.classes.items[slice.offset..][0..slice.length], 0..) |class, i| {
-            if (class.name.x == name.x and self.isClassValid(&class)) {
+            if (class.name == name and self.isClassValid(&class)) {
                 return @enumFromInt(slice.offset + i);
             }
         }
@@ -283,7 +283,7 @@ pub fn findClassInPackage(self: *const Db, pkg: Package.Index, name: StringHandl
 
     // Fall back to linear scan (needed when index is stale or not built)
     for (self.classes.items, 0..) |class, i| {
-        if (class.package == pkg and class.name.x == name.x and self.isClassValid(&class)) {
+        if (class.package == pkg and class.name == name and self.isClassValid(&class)) {
             return @enumFromInt(i);
         }
     }
@@ -345,13 +345,10 @@ pub fn getImportsSlice(self: *const Db, slice: Import.Slice) []const Import {
 }
 
 pub fn classMatchesImport(_: *const Db, class: Class, import_decl: Import) bool {
-    if (import_decl.is_wildcard) {
+    if (import_decl.isWildcard()) {
         return class.package == import_decl.package;
     }
-    if (import_decl.class_name) |class_name| {
-        return class.package == import_decl.package and class.name.x == class_name.x;
-    }
-    return false;
+    return class.package == import_decl.package and class.name == import_decl.class_name;
 }
 
 // ============================================================================
@@ -469,10 +466,13 @@ pub const Package = struct {
 
 pub const Import = struct {
     package: Package.Index,
-    class_name: ?StringHandle, // null for wildcard imports
+    class_name: StringHandle, // StringHandle.wildcard for wildcard imports
     is_static: bool,
-    is_wildcard: bool,
     offset: u32, // Source location for LSP navigation
+
+    pub fn isWildcard(self: Import) bool {
+        return self.class_name == .wildcard;
+    }
 
     pub const Index = enum(u32) { _ };
     pub const Slice = struct { offset: u32, length: u32 };
@@ -488,7 +488,7 @@ pub const Class = struct {
     visibility: Visibility,
     flags: Flags,
 
-    superclass: ?Class.Index,
+    superclass: Class.Index, // .none for Object, .Object for most classes
     interfaces: Class.Slice,
 
     type_params: TypeParam.Slice,
@@ -513,6 +513,10 @@ pub const Class = struct {
     };
 
     pub const Index = enum(u32) {
+        // Sentinel for "no superclass" (only java.lang.Object has this)
+        none,
+        // Sentinel for unresolved type references
+        unresolved,
         // Well-known classes from java.lang
         Object,
         String,
@@ -568,7 +572,10 @@ pub const Field = struct {
         _padding: u4 = 0,
     };
 
-    pub const Index = enum(u32) { _ };
+    pub const Index = enum(u32) {
+        unresolved = std.math.maxInt(u32),
+        _,
+    };
     pub const Slice = struct { offset: u32, length: u32 };
 };
 
@@ -609,7 +616,10 @@ pub const Method = struct {
         _padding: u8 = 0,
     };
 
-    pub const Index = enum(u32) { _ };
+    pub const Index = enum(u32) {
+        unresolved = std.math.maxInt(u32),
+        _,
+    };
     pub const Slice = struct { offset: u32, length: u32 };
 };
 
@@ -635,11 +645,11 @@ pub const TypeParam = struct {
 
 pub const MethodCall = struct {
     caller: Method.Index, // Method containing the call
-    callee: ?Method.Index, // Resolved target (null if unresolved)
+    callee: Method.Index, // Resolved target (.unresolved if not yet resolved)
     name: StringHandle, // Method name being called
     file: File.Index,
     offset: u32,
-    receiver_type: ?Class.Index, // Type of object being called on
+    receiver_type: Class.Index, // Type of object being called on (.unresolved if unknown)
 
     // Generation for incremental invalidation
     generation: u32 = 0,
@@ -650,7 +660,7 @@ pub const MethodCall = struct {
 
 pub const FieldRef = struct {
     accessor: Method.Index, // Method accessing the field
-    field: ?Field.Index, // Resolved field (null if unresolved)
+    field: Field.Index, // Resolved field (.unresolved if not yet resolved)
     name: StringHandle, // Field name being accessed
     file: File.Index,
     offset: u32,
@@ -664,7 +674,7 @@ pub const FieldRef = struct {
 };
 
 pub const TypeRef = struct {
-    class: ?Class.Index, // Resolved type (null if unresolved)
+    class: Class.Index, // Resolved type (.unresolved if not yet resolved)
     name: StringHandle, // As written in source (simple name)
     parts: StringHandle.Slice, // For qualified names, empty for simple names
     file: File.Index,
@@ -758,7 +768,7 @@ test "class FQN" {
         .end_offset = 100,
         .visibility = .public,
         .flags = .{},
-        .superclass = null,
+        .superclass = .Object,
         .interfaces = .{ .offset = 0, .length = 0 },
         .type_params = .{ .offset = 0, .length = 0 },
         .enclosing = null,
@@ -794,7 +804,7 @@ test "import matching" {
         .end_offset = 100,
         .visibility = .public,
         .flags = .{},
-        .superclass = null,
+        .superclass = .Object,
         .interfaces = .{ .offset = 0, .length = 0 },
         .type_params = .{ .offset = 0, .length = 0 },
         .enclosing = null,
@@ -806,11 +816,11 @@ test "import matching" {
     // Wildcard import should match
     const wildcard_import = Import{
         .package = pkg,
-        .class_name = null,
+        .class_name = StringHandle.wildcard,
         .is_static = false,
-        .is_wildcard = true,
         .offset = 0,
     };
+    try std.testing.expect(wildcard_import.isWildcard());
     try std.testing.expect(db.classMatchesImport(class, wildcard_import));
 
     // Explicit import with matching name should match
@@ -818,9 +828,9 @@ test "import matching" {
         .package = pkg,
         .class_name = my_class,
         .is_static = false,
-        .is_wildcard = false,
         .offset = 0,
     };
+    try std.testing.expect(!explicit_import.isWildcard());
     try std.testing.expect(db.classMatchesImport(class, explicit_import));
 
     // Explicit import with different name should not match
@@ -828,7 +838,6 @@ test "import matching" {
         .package = pkg,
         .class_name = other_class,
         .is_static = false,
-        .is_wildcard = false,
         .offset = 0,
     };
     try std.testing.expect(!db.classMatchesImport(class, other_import));
@@ -871,7 +880,7 @@ test "incremental indexing - invalidation filters stale entities" {
         .end_offset = 100,
         .visibility = .public,
         .flags = .{},
-        .superclass = null,
+        .superclass = .Object,
         .interfaces = .{ .offset = 0, .length = 0 },
         .type_params = .{ .offset = 0, .length = 0 },
         .enclosing = null,
@@ -930,7 +939,7 @@ test "incremental indexing - invalidation filters stale entities" {
         .end_offset = 150, // Different end offset
         .visibility = .public,
         .flags = .{},
-        .superclass = null,
+        .superclass = .Object,
         .interfaces = .{ .offset = 0, .length = 0 },
         .type_params = .{ .offset = 0, .length = 0 },
         .enclosing = null,

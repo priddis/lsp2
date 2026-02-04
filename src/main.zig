@@ -4999,10 +4999,10 @@ test "error_produces_ast" {
 }
 
 const std = @import("std");
-const StringTable = @import("StringTable.zig");
-const Tokenizer = @import("Tokenizer.zig");
-const Parser = @import("Parser.zig");
-const Ast = @import("Ast.zig");
+const StringTable = @import("StringTable");
+const Tokenizer = @import("Tokenizer");
+const Parser = @import("Parser");
+const Ast = @import("Ast");
 const Snapshot = @import("Snapshot.zig");
 const Config = @import("Config.zig");
 const snap = Snapshot.snap;

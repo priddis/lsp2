@@ -1,21 +1,21 @@
 const std = @import("std");
-const StringTable = @import("StringTable.zig");
+const StringTable = @import("StringTable");
 const StringHandle = StringTable.StringHandle;
-const Tokenizer = @import("Tokenizer.zig");
+const Tokenizer = @import("Tokenizer");
 const Token = Tokenizer.Token;
 const TokenList = Tokenizer.TokenList;
-const Ast = @import("Ast.zig");
+const Ast = @import("Ast");
 const NodeIndex = Ast.NodeIndex;
 
 const Parser = @This();
-const grammar = @import("grammar.zig");
+const grammar = @import("grammar");
 const assert = std.debug.assert;
 
 pub const ParseError = struct {
     offset: u32, // Byte offset in source
     length: u16, // Length of problematic span
     msg: Message,
-    expected: ?Tokenizer.TokenType, // What was expected (for missing token errors)
+    expected: Tokenizer.TokenType, // What was expected (for missing token errors), .none if N/A
 
     pub const Message = enum {
         missing_token,
@@ -66,7 +66,7 @@ pub fn parse(
             .offset = tok_err.offset,
             .length = tok_err.length,
             .msg = msg,
-            .expected = null,
+            .expected = .none,
         }) catch {};
     }
 
@@ -82,7 +82,7 @@ pub fn peek(self: *Parser) Token {
     if (self.fuel == 0) {
         // Parser stuck without making progress - record error and force advance
         const t = self.tokens.peek();
-        self.reportError(.fuel_exhausted, null);
+        self.reportError(.fuel_exhausted, .none);
 
         // Force advance to make progress and reset fuel
         self.tokens.advance();
@@ -98,7 +98,7 @@ pub fn peek(self: *Parser) Token {
 pub fn peekRight(self: *Parser, n: usize) Token {
     if (self.fuel == 0) {
         // Fuel exhausted during lookahead - record error and force advance
-        self.reportError(.fuel_exhausted, null);
+        self.reportError(.fuel_exhausted, .none);
         self.tokens.advance();
         self.fuel = std.math.maxInt(u16);
     }
@@ -109,7 +109,7 @@ pub fn peekRight(self: *Parser, n: usize) Token {
 pub fn peekLeft(self: *Parser, n: usize) Token {
     if (self.fuel == 0) {
         // Fuel exhausted during lookahead - record error and force advance
-        self.reportError(.fuel_exhausted, null);
+        self.reportError(.fuel_exhausted, .none);
         self.tokens.advance();
         self.fuel = std.math.maxInt(u16);
     }
@@ -128,13 +128,13 @@ pub fn choice(self: *Parser, token_type: Tokenizer.TokenType) bool {
     return t.type == token_type;
 }
 
-pub fn choiceT(self: *Parser, token_type: Tokenizer.TokenType) ?Token {
+pub fn choiceT(self: *Parser, token_type: Tokenizer.TokenType) Token {
     const t = self.tokens.peek();
     if (t.type == token_type) {
         self.advance();
         return t;
     }
-    return null;
+    return Token.none;
 }
 
 pub fn matchToken(self: *Parser, token_type: Tokenizer.TokenType) bool {
@@ -189,7 +189,7 @@ pub fn tryExpectToken(self: *Parser, token_type: Tokenizer.TokenType) bool {
     return true;
 }
 
-pub fn reportError(self: *Parser, msg: ParseError.Message, expected: ?Tokenizer.TokenType) void {
+pub fn reportError(self: *Parser, msg: ParseError.Message, expected: Tokenizer.TokenType) void {
     const token = self.tokens.peek();
     self.parse_errors.append(self.gpa, .{
         .offset = token.offset,
@@ -200,7 +200,7 @@ pub fn reportError(self: *Parser, msg: ParseError.Message, expected: ?Tokenizer.
 }
 
 /// Report an error with a specific offset (for errors at a different position than current token)
-pub fn reportErrorAt(self: *Parser, offset: u32, length: u16, msg: ParseError.Message, expected: ?Tokenizer.TokenType) void {
+pub fn reportErrorAt(self: *Parser, offset: u32, length: u16, msg: ParseError.Message, expected: Tokenizer.TokenType) void {
     self.parse_errors.append(self.gpa, .{
         .offset = offset,
         .length = length,
@@ -237,13 +237,13 @@ pub fn recover(self: *Parser) void {
     }
 }
 
-pub fn consumeToken(self: *Parser, token_type: Tokenizer.TokenType) ?Token {
+pub fn consumeToken(self: *Parser, token_type: Tokenizer.TokenType) Token {
     if (self.matchToken(token_type)) {
         const tok = self.peek();
         self.advance();
         return tok;
     }
-    return null;
+    return Token.none;
 }
 
 pub fn addSibling(self: *Parser, tag: Ast.Tag, value: StringHandle, offset: u32) void {

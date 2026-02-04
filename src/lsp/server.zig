@@ -1,12 +1,12 @@
 const std = @import("std");
-const types = @import("lsp_types.zig");
-const Transport = @import("lsp_transport.zig").Transport;
-const Db = @import("db.zig");
-const Ast = @import("Ast.zig");
-const Parser = @import("Parser.zig");
-const Extractor = @import("extractor.zig");
-const Resolver = @import("resolver.zig");
-const StringTable = @import("StringTable.zig");
+const types = @import("types");
+const Transport = @import("transport").Transport;
+const Db = @import("Db");
+const Ast = @import("Ast");
+const Parser = @import("Parser");
+const Extractor = @import("extractor");
+const Resolver = @import("resolver");
+const StringTable = @import("StringTable");
 
 const log = std.log.scoped(.lsp);
 
@@ -116,31 +116,46 @@ pub const Server = struct {
 
         // Dispatch based on method
         if (std.mem.eql(u8, method_str, "initialize")) {
-            try self.handleInitialize(id.?, params);
+            const req_id = id orelse return self.logInvalidRequest("initialize requires id");
+            try self.handleInitialize(req_id, params);
         } else if (std.mem.eql(u8, method_str, "initialized")) {
             try self.handleInitialized();
         } else if (std.mem.eql(u8, method_str, "shutdown")) {
-            try self.handleShutdown(id.?);
+            const req_id = id orelse return self.logInvalidRequest("shutdown requires id");
+            try self.handleShutdown(req_id);
         } else if (std.mem.eql(u8, method_str, "exit")) {
             self.shutdown_requested = true;
         } else if (std.mem.eql(u8, method_str, "textDocument/didOpen")) {
-            try self.handleDidOpen(params.?);
+            const p = params orelse return self.logInvalidRequest("didOpen requires params");
+            try self.handleDidOpen(p);
         } else if (std.mem.eql(u8, method_str, "textDocument/didChange")) {
-            try self.handleDidChange(params.?);
+            const p = params orelse return self.logInvalidRequest("didChange requires params");
+            try self.handleDidChange(p);
         } else if (std.mem.eql(u8, method_str, "textDocument/didClose")) {
-            try self.handleDidClose(params.?);
+            const p = params orelse return self.logInvalidRequest("didClose requires params");
+            try self.handleDidClose(p);
         } else if (std.mem.eql(u8, method_str, "textDocument/didSave")) {
             // No action needed for now
         } else if (std.mem.eql(u8, method_str, "textDocument/definition")) {
-            try self.handleDefinition(id.?, params.?);
+            const req_id = id orelse return self.logInvalidRequest("definition requires id");
+            const p = params orelse return self.sendInvalidParams(req_id, "definition requires params");
+            try self.handleDefinition(req_id, p);
         } else if (std.mem.eql(u8, method_str, "textDocument/references")) {
-            try self.handleReferences(id.?, params.?);
+            const req_id = id orelse return self.logInvalidRequest("references requires id");
+            const p = params orelse return self.sendInvalidParams(req_id, "references requires params");
+            try self.handleReferences(req_id, p);
         } else if (std.mem.eql(u8, method_str, "textDocument/hover")) {
-            try self.handleHover(id.?, params.?);
+            const req_id = id orelse return self.logInvalidRequest("hover requires id");
+            const p = params orelse return self.sendInvalidParams(req_id, "hover requires params");
+            try self.handleHover(req_id, p);
         } else if (std.mem.eql(u8, method_str, "textDocument/documentSymbol")) {
-            try self.handleDocumentSymbol(id.?, params.?);
+            const req_id = id orelse return self.logInvalidRequest("documentSymbol requires id");
+            const p = params orelse return self.sendInvalidParams(req_id, "documentSymbol requires params");
+            try self.handleDocumentSymbol(req_id, p);
         } else if (std.mem.eql(u8, method_str, "workspace/symbol")) {
-            try self.handleWorkspaceSymbol(id.?, params.?);
+            const req_id = id orelse return self.logInvalidRequest("workspaceSymbol requires id");
+            const p = params orelse return self.sendInvalidParams(req_id, "workspaceSymbol requires params");
+            try self.handleWorkspaceSymbol(req_id, p);
         } else if (std.mem.eql(u8, method_str, "$/cancelRequest")) {
             // Ignore cancel requests for now
         } else if (std.mem.eql(u8, method_str, "$/setTrace")) {
@@ -150,6 +165,14 @@ pub const Server = struct {
                 try self.transport.sendError(i, types.ResponseError.Code.MethodNotFound, "Method not found");
             }
         }
+    }
+
+    fn logInvalidRequest(_: *Server, msg: []const u8) void {
+        log.warn("Invalid request: {s}", .{msg});
+    }
+
+    fn sendInvalidParams(self: *Server, id: types.JsonRpcMessage.Id, msg: []const u8) void {
+        self.transport.sendError(id, types.ResponseError.Code.InvalidParams, msg) catch {};
     }
 
     // ========================================================================
@@ -209,10 +232,10 @@ pub const Server = struct {
     // ========================================================================
 
     fn handleDidOpen(self: *Server, params: std.json.Value) !void {
-        const text_doc = params.object.get("textDocument").?.object;
-        const uri = text_doc.get("uri").?.string;
-        const text = text_doc.get("text").?.string;
-        const version = @as(i32, @intCast(text_doc.get("version").?.integer));
+        const text_doc = (params.object.get("textDocument") orelse return).object;
+        const uri = (text_doc.get("uri") orelse return).string;
+        const text = (text_doc.get("text") orelse return).string;
+        const version = @as(i32, @intCast((text_doc.get("version") orelse return).integer));
 
         // Store document
         const uri_copy = try self.allocator.dupe(u8, uri);
@@ -240,17 +263,17 @@ pub const Server = struct {
     }
 
     fn handleDidChange(self: *Server, params: std.json.Value) !void {
-        const text_doc = params.object.get("textDocument").?.object;
-        const uri = text_doc.get("uri").?.string;
-        const version = @as(i32, @intCast(text_doc.get("version").?.integer));
-        const changes = params.object.get("contentChanges").?.array;
+        const text_doc = (params.object.get("textDocument") orelse return).object;
+        const uri = (text_doc.get("uri") orelse return).string;
+        const version = @as(i32, @intCast((text_doc.get("version") orelse return).integer));
+        const changes = (params.object.get("contentChanges") orelse return).array;
 
         const doc = self.documents.getPtr(uri) orelse return;
 
         // For full sync, take the last change
         if (changes.items.len > 0) {
             const last_change = changes.items[changes.items.len - 1].object;
-            const text = last_change.get("text").?.string;
+            const text = (last_change.get("text") orelse return).string;
 
             // Free old content
             self.allocator.free(doc.content);
@@ -274,8 +297,8 @@ pub const Server = struct {
     }
 
     fn handleDidClose(self: *Server, params: std.json.Value) !void {
-        const text_doc = params.object.get("textDocument").?.object;
-        const uri = text_doc.get("uri").?.string;
+        const text_doc = (params.object.get("textDocument") orelse return).object;
+        const uri = (text_doc.get("uri") orelse return).string;
 
         if (self.documents.fetchRemove(uri)) |kv| {
             self.allocator.free(kv.key);
@@ -289,11 +312,13 @@ pub const Server = struct {
     // ========================================================================
 
     fn handleDefinition(self: *Server, id: types.JsonRpcMessage.Id, params: std.json.Value) !void {
-        const text_doc = params.object.get("textDocument").?.object;
-        const uri = text_doc.get("uri").?.string;
-        const position = params.object.get("position").?.object;
-        const line = @as(u32, @intCast(position.get("line").?.integer));
-        const character = @as(u32, @intCast(position.get("character").?.integer));
+        const text_doc_val = params.object.get("textDocument") orelse return self.transport.sendNullResponse(id);
+        const text_doc = text_doc_val.object;
+        const uri = (text_doc.get("uri") orelse return self.transport.sendNullResponse(id)).string;
+        const position_val = params.object.get("position") orelse return self.transport.sendNullResponse(id);
+        const position = position_val.object;
+        const line = @as(u32, @intCast((position.get("line") orelse return self.transport.sendNullResponse(id)).integer));
+        const character = @as(u32, @intCast((position.get("character") orelse return self.transport.sendNullResponse(id)).integer));
 
         const doc = self.documents.get(uri) orelse {
             try self.transport.sendNullResponse(id);
@@ -309,10 +334,11 @@ pub const Server = struct {
         const offset = self.positionToOffset(doc.content, line, character);
 
         // Find node at offset
-        const node = ast.findNodeAtOffset(offset) orelse {
+        const node = ast.findNodeAtOffset(offset);
+        if (node == .none) {
             try self.transport.sendNullResponse(id);
             return;
-        };
+        }
 
         // Try to find definition
         if (self.findDefinitionForNode(&ast, node, doc.file_index)) |def| {
@@ -341,11 +367,14 @@ pub const Server = struct {
     }
 
     fn handleReferences(self: *Server, id: types.JsonRpcMessage.Id, params: std.json.Value) !void {
-        const text_doc = params.object.get("textDocument").?.object;
-        const uri = text_doc.get("uri").?.string;
-        const position = params.object.get("position").?.object;
-        const line = @as(u32, @intCast(position.get("line").?.integer));
-        const character = @as(u32, @intCast(position.get("character").?.integer));
+        const empty_locations = @as([]const types.Location, &.{});
+        const text_doc_val = params.object.get("textDocument") orelse return self.transport.sendResponse(id, empty_locations);
+        const text_doc = text_doc_val.object;
+        const uri = (text_doc.get("uri") orelse return self.transport.sendResponse(id, empty_locations)).string;
+        const position_val = params.object.get("position") orelse return self.transport.sendResponse(id, empty_locations);
+        const position = position_val.object;
+        const line = @as(u32, @intCast((position.get("line") orelse return self.transport.sendResponse(id, empty_locations)).integer));
+        const character = @as(u32, @intCast((position.get("character") orelse return self.transport.sendResponse(id, empty_locations)).integer));
 
         const doc = self.documents.get(uri) orelse {
             try self.transport.sendResponse(id, @as([]const types.Location, &.{}));
@@ -358,10 +387,11 @@ pub const Server = struct {
         };
 
         const offset = self.positionToOffset(doc.content, line, character);
-        const node = ast.findNodeAtOffset(offset) orelse {
+        const node = ast.findNodeAtOffset(offset);
+        if (node == .none) {
             try self.transport.sendResponse(id, @as([]const types.Location, &.{}));
             return;
-        };
+        }
 
         var locations: std.ArrayList(types.Location) = .empty;
         defer locations.deinit(self.allocator);
@@ -431,11 +461,13 @@ pub const Server = struct {
     }
 
     fn handleHover(self: *Server, id: types.JsonRpcMessage.Id, params: std.json.Value) !void {
-        const text_doc = params.object.get("textDocument").?.object;
-        const uri = text_doc.get("uri").?.string;
-        const position = params.object.get("position").?.object;
-        const line = @as(u32, @intCast(position.get("line").?.integer));
-        const character = @as(u32, @intCast(position.get("character").?.integer));
+        const text_doc_val = params.object.get("textDocument") orelse return self.transport.sendNullResponse(id);
+        const text_doc = text_doc_val.object;
+        const uri = (text_doc.get("uri") orelse return self.transport.sendNullResponse(id)).string;
+        const position_val = params.object.get("position") orelse return self.transport.sendNullResponse(id);
+        const position = position_val.object;
+        const line = @as(u32, @intCast((position.get("line") orelse return self.transport.sendNullResponse(id)).integer));
+        const character = @as(u32, @intCast((position.get("character") orelse return self.transport.sendNullResponse(id)).integer));
 
         const doc = self.documents.get(uri) orelse {
             try self.transport.sendNullResponse(id);
@@ -448,10 +480,11 @@ pub const Server = struct {
         };
 
         const offset = self.positionToOffset(doc.content, line, character);
-        const node = ast.findNodeAtOffset(offset) orelse {
+        const node = ast.findNodeAtOffset(offset);
+        if (node == .none) {
             try self.transport.sendNullResponse(id);
             return;
-        };
+        }
 
         // Get hover info based on node type
         var hover_buf: [1024]u8 = undefined;
@@ -469,8 +502,10 @@ pub const Server = struct {
     }
 
     fn handleDocumentSymbol(self: *Server, id: types.JsonRpcMessage.Id, params: std.json.Value) !void {
-        const text_doc = params.object.get("textDocument").?.object;
-        const uri = text_doc.get("uri").?.string;
+        const empty_symbols = @as([]const types.SymbolInformation, &.{});
+        const text_doc_val = params.object.get("textDocument") orelse return self.transport.sendResponse(id, empty_symbols);
+        const text_doc = text_doc_val.object;
+        const uri = (text_doc.get("uri") orelse return self.transport.sendResponse(id, empty_symbols)).string;
 
         const doc = self.documents.get(uri) orelse {
             try self.transport.sendResponse(id, @as([]const types.SymbolInformation, &.{}));
@@ -761,7 +796,7 @@ pub const Server = struct {
                     // Skip stale methods
                     if (!self.db.isMethodValid(method)) continue;
 
-                    if (method.name.x == name.x) {
+                    if (method.name == name) {
                         const class = self.db.getClass(method.class);
                         if (class.file == fi) {
                             return .{ .method = @enumFromInt(i) };
@@ -774,7 +809,7 @@ pub const Server = struct {
                 // Skip stale methods
                 if (!self.db.isMethodValid(method)) continue;
 
-                if (method.name.x == name.x) {
+                if (method.name == name) {
                     return .{ .method = @enumFromInt(i) };
                 }
             }
@@ -795,7 +830,7 @@ pub const Server = struct {
                 // Skip stale classes
                 if (!self.db.isClassValid(class)) continue;
 
-                if (class.name.x == name.x) {
+                if (class.name == name) {
                     return .{ .class = @enumFromInt(i) };
                 }
             }
@@ -809,7 +844,7 @@ pub const Server = struct {
                     // Skip stale fields
                     if (!self.db.isFieldValid(field)) continue;
 
-                    if (field.name.x == name.x) {
+                    if (field.name == name) {
                         const class = self.db.getClass(field.class);
                         if (class.file == fi) {
                             return .{ .field = @enumFromInt(i) };
@@ -822,7 +857,7 @@ pub const Server = struct {
                 // Skip stale fields
                 if (!self.db.isFieldValid(field)) continue;
 
-                if (field.name.x == name.x) {
+                if (field.name == name) {
                     return .{ .field = @enumFromInt(i) };
                 }
             }
@@ -839,7 +874,7 @@ pub const Server = struct {
             // Skip stale methods
             if (!self.db.isMethodValid(method)) continue;
 
-            if (method.name.x == name_handle.x) {
+            if (method.name == name_handle) {
                 const class = self.db.getClass(method.class);
                 const class_name = self.strings.toSlice(class.name);
                 const method_name = self.strings.toSlice(method.name);
@@ -877,7 +912,7 @@ pub const Server = struct {
             // Skip stale classes
             if (!self.db.isClassValid(class)) continue;
 
-            if (class.name.x == name_handle.x) {
+            if (class.name == name_handle) {
                 var fqn_buf: [256]u8 = undefined;
                 const fqn = self.db.classFqn(class.*, &fqn_buf);
 
@@ -912,7 +947,7 @@ pub const Server = struct {
             // Skip stale fields
             if (!self.db.isFieldValid(field)) continue;
 
-            if (field.name.x == name_handle.x) {
+            if (field.name == name_handle) {
                 const class = self.db.getClass(field.class);
                 const class_name = self.strings.toSlice(class.name);
                 const field_name = self.strings.toSlice(field.name);
@@ -942,8 +977,7 @@ pub const Server = struct {
         return null;
     }
 
-    fn positionToOffset(self: *Server, content: []const u8, line: u32, character: u32) u32 {
-        _ = self;
+    fn positionToOffset(_: *Server, content: []const u8, line: u32, character: u32) u32 {
         var current_line: u32 = 0;
         var offset: u32 = 0;
 
@@ -962,8 +996,7 @@ pub const Server = struct {
         return offset;
     }
 
-    fn offsetToPosition(self: *Server, content: []const u8, offset: u32) types.Position {
-        _ = self;
+    fn offsetToPosition(_: *Server, content: []const u8, offset: u32) types.Position {
         var line: u32 = 0;
         var character: u32 = 0;
 
@@ -1431,7 +1464,7 @@ pub const Server = struct {
     fn remapAstStrings(self: *Server, ast: *Ast, local_strings: *StringTable) !void {
         const texts = ast.nodes.items(.text);
         for (texts) |*text| {
-            if (text.x != 0) {
+            if (text.* != .empty) {
                 // Get the string from local table and re-intern in main table
                 const str = local_strings.toSlice(text.*);
                 text.* = try self.strings.put(str);
@@ -1442,7 +1475,7 @@ pub const Server = struct {
 
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
+    defer std.debug.assert(gpa.deinit() == .ok);
     const allocator = gpa.allocator();
 
     var server = Server.init(allocator);

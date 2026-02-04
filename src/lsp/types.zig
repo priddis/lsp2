@@ -16,9 +16,7 @@ pub const JsonRpcMessage = struct {
         integer: i64,
         string: []const u8,
 
-        pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !Id {
-            _ = allocator;
-            _ = options;
+        pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !Id {
             switch (source.*) {
                 .number => |n| return .{ .integer = n.int },
                 .string => |s| return .{ .string = s },

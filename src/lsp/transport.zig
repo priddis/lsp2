@@ -1,5 +1,5 @@
 const std = @import("std");
-const types = @import("lsp_types.zig");
+const types = @import("types");
 const posix = std.posix;
 const system = std.posix.system;
 
@@ -174,8 +174,7 @@ pub const Transport = struct {
         try self.writeRaw(response.items);
     }
 
-    fn writeRaw(self: *Transport, content: []const u8) !void {
-        _ = self;
+    fn writeRaw(_: *Transport, content: []const u8) !void {
         var header_buf: [64]u8 = undefined;
         const header = std.fmt.bufPrint(&header_buf, "Content-Length: {d}\r\n\r\n", .{content.len}) catch unreachable;
 

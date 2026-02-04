@@ -1,5 +1,5 @@
 const std = @import("std");
-const StringTable = @import("StringTable.zig");
+const StringTable = @import("StringTable");
 const StringHandle = StringTable.StringHandle;
 
 const State = enum {
@@ -26,7 +26,8 @@ pub const Token = struct {
     type: TokenType,
     offset: u32,
 
-    const eof_token: Token = .{ .type = .eof, .str = .{ .x = 0 }, .offset = 0 };
+    pub const none: Token = .{ .type = .none, .str = .empty, .offset = 0 };
+    const eof_token: Token = .{ .type = .eof, .str = .empty, .offset = 0 };
 
     pub fn isTypeOrIdentifier(t: *const Token) bool {
         return switch (t.type) {
@@ -969,6 +970,7 @@ pub fn tokenize(text: [:0]const u8, string_table: *StringTable, gpa: std.mem.All
 
 //TokenTypes are lowercase to distinguish from Ast.Tag
 pub const TokenType = enum {
+    none, // Sentinel for "no token" - used instead of optionals
     eof,
     @"error", // Invalid/unknown token for error recovery
     identifier,
