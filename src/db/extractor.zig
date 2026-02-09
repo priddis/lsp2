@@ -1,7 +1,7 @@
 const std = @import("std");
-const Ast = @import("Ast");
-const Db = @import("Db");
-const StringTable = @import("StringTable");
+const Ast = @import("../parser/Ast.zig");
+const Db = @import("Db.zig");
+const StringTable = @import("../StringTable.zig");
 const StringHandle = StringTable.StringHandle;
 
 const Extractor = @This();
@@ -165,7 +165,7 @@ fn extractTopLevelDecls(self: *Extractor) !void {
         const node: Ast.NodeIndex = @enumFromInt(i);
 
         if (isClassDecl(tag) or isInterfaceDecl(tag) or isEnumDecl(tag) or isRecordDecl(tag)) {
-            _ = try self.extractClass(node, null);
+            _ = try self.extractClass(node, .none);
         }
 
         // Skip to next top-level node
@@ -174,7 +174,7 @@ fn extractTopLevelDecls(self: *Extractor) !void {
     }
 }
 
-fn extractClass(self: *Extractor, node: Ast.NodeIndex, enclosing: ?Db.Class.Index) error{OutOfMemory}!Db.Class.Index {
+fn extractClass(self: *Extractor, node: Ast.NodeIndex, enclosing: Db.Class.Index) error{OutOfMemory}!Db.Class.Index {
     const tag = self.ast.getTag(node);
     const name = self.ast.getText(node);
     const offset = self.ast.getOffset(node);
@@ -295,7 +295,7 @@ fn extractMethod(self: *Extractor, node: Ast.NodeIndex, class_index: Db.Class.In
         .end_offset = end_offset,
         .visibility = visibility,
         .flags = flags,
-        .return_type = null,
+        .return_type = .none,
         .parameters = .{ .offset = 0, .length = 0 },
         .type_params = .{ .offset = 0, .length = 0 },
         .throws = .{ .offset = 0, .length = 0 },
@@ -880,7 +880,7 @@ fn extractFieldFlags(tag: Ast.Tag) Db.Field.Flags {
 // Tests
 // ============================================================================
 
-const Parser = @import("Parser");
+const Parser = @import("../parser/Parser.zig");
 
 test "extract simple class" {
     const source =

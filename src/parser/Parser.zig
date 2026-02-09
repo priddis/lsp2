@@ -1,14 +1,14 @@
 const std = @import("std");
-const StringTable = @import("StringTable");
+const StringTable = @import("../StringTable.zig");
 const StringHandle = StringTable.StringHandle;
-const Tokenizer = @import("Tokenizer");
+const Tokenizer = @import("Tokenizer.zig");
 const Token = Tokenizer.Token;
 const TokenList = Tokenizer.TokenList;
-const Ast = @import("Ast");
+const Ast = @import("Ast.zig");
 const NodeIndex = Ast.NodeIndex;
 
 const Parser = @This();
-const grammar = @import("grammar");
+const grammar = @import("grammar.zig");
 const assert = std.debug.assert;
 
 pub const ParseError = struct {

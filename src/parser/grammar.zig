@@ -1,12 +1,12 @@
 const std = @import("std");
-const StringTable = @import("StringTable");
+const StringTable = @import("../StringTable.zig");
 const StringHandle = StringTable.StringHandle;
-const Tokenizer = @import("Tokenizer");
+const Tokenizer = @import("Tokenizer.zig");
 const Token = Tokenizer.Token;
 const TokenList = Tokenizer.TokenList;
-const Ast = @import("Ast");
+const Ast = @import("Ast.zig");
 const NodeIndex = Ast.NodeIndex;
-const Parser = @import("Parser");
+const Parser = @import("Parser.zig");
 
 // ============================================================================
 // Lookahead Limits

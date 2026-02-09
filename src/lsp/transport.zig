@@ -1,5 +1,5 @@
 const std = @import("std");
-const types = @import("types");
+const types = @import("types.zig");
 const posix = std.posix;
 const system = std.posix.system;
 

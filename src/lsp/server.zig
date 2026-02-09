@@ -1,12 +1,12 @@
 const std = @import("std");
-const types = @import("types");
-const Transport = @import("transport").Transport;
-const Db = @import("Db");
-const Ast = @import("Ast");
-const Parser = @import("Parser");
-const Extractor = @import("extractor");
-const Resolver = @import("resolver");
-const StringTable = @import("StringTable");
+const types = @import("types.zig");
+const Transport = @import("transport.zig").Transport;
+const Db = @import("../db/Db.zig");
+const Ast = @import("../parser/Ast.zig");
+const Parser = @import("../parser/Parser.zig");
+const Extractor = @import("../db/extractor.zig");
+const Resolver = @import("../db/resolver.zig");
+const StringTable = @import("../StringTable.zig");
 
 const log = std.log.scoped(.lsp);
 
@@ -891,8 +891,8 @@ pub const Server = struct {
                 const abstract_str: []const u8 = if (method.flags.is_abstract) "abstract " else "";
 
                 // Get return type if available
-                const return_type = if (method.return_type) |rt|
-                    self.strings.toSlice(self.db.type_refs.items[@intFromEnum(rt)].name)
+                const return_type = if (method.return_type != .none)
+                    self.strings.toSlice(self.db.type_refs.items[@intFromEnum(method.return_type)].name)
                 else
                     "void";
 
@@ -1014,7 +1014,7 @@ pub const Server = struct {
         return .{ .line = line, .character = character };
     }
 
-    fn indexWorkspace(self: *Server, root_uri: []const u8) !void {
+    pub fn indexWorkspace(self: *Server, root_uri: []const u8) !void {
         // Convert URI to path
         const path = uriToPath(root_uri) orelse return;
 
@@ -1059,6 +1059,7 @@ pub const Server = struct {
         try Resolver.resolveAll(&self.db, self.allocator);
 
         log.info("Indexed workspace: {} classes, {} methods", .{ self.db.classes.items.len, self.db.methods.items.len });
+        self.db.printMemoryStats();
     }
 
     fn uriToPath(uri: []const u8) ?[]const u8 {

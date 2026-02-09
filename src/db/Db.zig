@@ -1,5 +1,5 @@
 const std = @import("std");
-const StringTable = @import("StringTable");
+const StringTable = @import("../StringTable.zig");
 const StringHandle = StringTable.StringHandle;
 
 const Db = @This();
@@ -69,6 +69,61 @@ pub fn deinit(self: *Db) void {
     self.classes_by_file.deinit(self.allocator);
     self.methods_by_class.deinit(self.allocator);
     self.file_generations.deinit(self.allocator);
+}
+
+pub fn printMemoryStats(self: *const Db) void {
+    const mb = 1024.0 * 1024.0;
+
+    const Entry = struct {
+        name: []const u8,
+        count: usize,
+        bytes: usize,
+    };
+
+    const entries = [_]Entry{
+        .{ .name = "files", .count = self.files.items.len, .bytes = self.files.capacity * @sizeOf(File) },
+        .{ .name = "packages", .count = self.packages.items.len, .bytes = self.packages.capacity * @sizeOf(Package) },
+        .{ .name = "classes", .count = self.classes.items.len, .bytes = self.classes.capacity * @sizeOf(Class) },
+        .{ .name = "methods", .count = self.methods.items.len, .bytes = self.methods.capacity * @sizeOf(Method) },
+        .{ .name = "fields", .count = self.fields.items.len, .bytes = self.fields.capacity * @sizeOf(Field) },
+        .{ .name = "parameters", .count = self.parameters.items.len, .bytes = self.parameters.capacity * @sizeOf(Parameter) },
+        .{ .name = "imports", .count = self.imports.items.len, .bytes = self.imports.capacity * @sizeOf(Import) },
+        .{ .name = "type_params", .count = self.type_params.items.len, .bytes = self.type_params.capacity * @sizeOf(TypeParam) },
+        .{ .name = "package_parts", .count = self.package_parts.items.len, .bytes = self.package_parts.capacity * @sizeOf(StringHandle) },
+        .{ .name = "method_calls", .count = self.method_calls.items.len, .bytes = self.method_calls.capacity * @sizeOf(MethodCall) },
+        .{ .name = "field_refs", .count = self.field_refs.items.len, .bytes = self.field_refs.capacity * @sizeOf(FieldRef) },
+        .{ .name = "type_refs", .count = self.type_refs.items.len, .bytes = self.type_refs.capacity * @sizeOf(TypeRef) },
+        .{ .name = "classes_by_package", .count = self.classes_by_package.count(), .bytes = hashMapBytes(@TypeOf(self.classes_by_package), self.classes_by_package.capacity()) },
+        .{ .name = "classes_by_file", .count = self.classes_by_file.count(), .bytes = hashMapBytes(@TypeOf(self.classes_by_file), self.classes_by_file.capacity()) },
+        .{ .name = "methods_by_class", .count = self.methods_by_class.count(), .bytes = hashMapBytes(@TypeOf(self.methods_by_class), self.methods_by_class.capacity()) },
+        .{ .name = "file_generations", .count = self.file_generations.count(), .bytes = hashMapBytes(@TypeOf(self.file_generations), self.file_generations.capacity()) },
+    };
+
+    var total_bytes: usize = 0;
+    std.debug.print("{s:<20} {s:>12} {s:>12} {s:>10}\n", .{ "Type", "Count", "Size (bytes)", "Size (MB)" });
+    std.debug.print("{s:-<20} {s:->12} {s:->12} {s:->10}\n", .{ "", "", "", "" });
+
+    for (entries) |e| {
+        total_bytes += e.bytes;
+        std.debug.print("{s:<20} {d:>12} {d:>12} {d:>10.2}\n", .{
+            e.name,
+            e.count,
+            e.bytes,
+            @as(f64, @floatFromInt(e.bytes)) / mb,
+        });
+    }
+
+    std.debug.print("{s:-<20} {s:->12} {s:->12} {s:->10}\n", .{ "", "", "", "" });
+    std.debug.print("{s:<20} {s:>12} {d:>12} {d:>10.2}\n", .{
+        "TOTAL",
+        "",
+        total_bytes,
+        @as(f64, @floatFromInt(total_bytes)) / mb,
+    });
+}
+
+fn hashMapBytes(comptime MapType: type, capacity: usize) usize {
+    return @sizeOf(MapType.Entry) * capacity;
 }
 
 // ============================================================================
@@ -492,7 +547,7 @@ pub const Class = struct {
     interfaces: Class.Slice,
 
     type_params: TypeParam.Slice,
-    enclosing: ?Class.Index, // For inner classes
+    enclosing: Class.Index, // For inner classes, .none if top-level
 
     methods: Method.Slice,
     fields: Field.Slice,
@@ -588,7 +643,7 @@ pub const Method = struct {
     visibility: Visibility,
     flags: Flags,
 
-    return_type: ?TypeRef.Index,
+    return_type: TypeRef.Index,
     parameters: Parameter.Slice,
     type_params: TypeParam.Slice,
     throws: Class.Slice,
@@ -701,7 +756,10 @@ pub const TypeRef = struct {
         annotation,
     };
 
-    pub const Index = enum(u32) { _ };
+    pub const Index = enum(u32) {
+        none = std.math.maxInt(u32),
+        _,
+    };
     pub const Slice = struct { offset: u32, length: u32 };
 };
 
@@ -771,7 +829,7 @@ test "class FQN" {
         .superclass = .Object,
         .interfaces = .{ .offset = 0, .length = 0 },
         .type_params = .{ .offset = 0, .length = 0 },
-        .enclosing = null,
+        .enclosing = .none,
         .methods = .{ .offset = 0, .length = 0 },
         .fields = .{ .offset = 0, .length = 0 },
         .inner_classes = .{ .offset = 0, .length = 0 },
@@ -807,7 +865,7 @@ test "import matching" {
         .superclass = .Object,
         .interfaces = .{ .offset = 0, .length = 0 },
         .type_params = .{ .offset = 0, .length = 0 },
-        .enclosing = null,
+        .enclosing = .none,
         .methods = .{ .offset = 0, .length = 0 },
         .fields = .{ .offset = 0, .length = 0 },
         .inner_classes = .{ .offset = 0, .length = 0 },
@@ -883,7 +941,7 @@ test "incremental indexing - invalidation filters stale entities" {
         .superclass = .Object,
         .interfaces = .{ .offset = 0, .length = 0 },
         .type_params = .{ .offset = 0, .length = 0 },
-        .enclosing = null,
+        .enclosing = .none,
         .methods = .{ .offset = 0, .length = 0 },
         .fields = .{ .offset = 0, .length = 0 },
         .inner_classes = .{ .offset = 0, .length = 0 },
@@ -899,7 +957,7 @@ test "incremental indexing - invalidation filters stale entities" {
         .end_offset = 50,
         .visibility = .public,
         .flags = .{},
-        .return_type = null,
+        .return_type = .none,
         .parameters = .{ .offset = 0, .length = 0 },
         .type_params = .{ .offset = 0, .length = 0 },
         .throws = .{ .offset = 0, .length = 0 },
@@ -942,7 +1000,7 @@ test "incremental indexing - invalidation filters stale entities" {
         .superclass = .Object,
         .interfaces = .{ .offset = 0, .length = 0 },
         .type_params = .{ .offset = 0, .length = 0 },
-        .enclosing = null,
+        .enclosing = .none,
         .methods = .{ .offset = 0, .length = 0 },
         .fields = .{ .offset = 0, .length = 0 },
         .inner_classes = .{ .offset = 0, .length = 0 },
@@ -958,7 +1016,7 @@ test "incremental indexing - invalidation filters stale entities" {
         .end_offset = 60,
         .visibility = .public,
         .flags = .{},
-        .return_type = null,
+        .return_type = .none,
         .parameters = .{ .offset = 0, .length = 0 },
         .type_params = .{ .offset = 0, .length = 0 },
         .throws = .{ .offset = 0, .length = 0 },

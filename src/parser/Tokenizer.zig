@@ -1,5 +1,5 @@
 const std = @import("std");
-const StringTable = @import("StringTable");
+const StringTable = @import("../StringTable.zig");
 const StringHandle = StringTable.StringHandle;
 
 const State = enum {

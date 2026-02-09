@@ -1,6 +1,6 @@
 const std = @import("std");
-const Db = @import("Db");
-const StringTable = @import("StringTable");
+const Db = @import("Db.zig");
+const StringTable = @import("../StringTable.zig");
 const StringHandle = StringTable.StringHandle;
 
 const Resolver = @This();
@@ -854,8 +854,8 @@ pub fn getDefinitionLocation(db: *Db, def: Definition) struct { file: Db.File.In
 // Tests
 // ============================================================================
 
-const Parser = @import("Parser");
-const Extractor = @import("extractor");
+const Parser = @import("../parser/Parser.zig");
+const Extractor = @import("extractor.zig");
 
 test "resolve primitive types" {
     var strings = StringTable.init(std.testing.allocator);

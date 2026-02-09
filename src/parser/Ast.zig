@@ -4,7 +4,7 @@ pub const NodeIndex = enum(u32) {
     _,
 };
 
-const Parser = @import("Parser");
+const Parser = @import("Parser.zig");
 
 allocator: std.mem.Allocator,
 nodes: std.MultiArrayList(struct {
@@ -661,7 +661,7 @@ pub fn queryMethodDefs(self: *Ast, allocator: std.mem.Allocator) ![]MethodDef {
     return methods.toOwnedSlice();
 }
 
-const StringTable = @import("StringTable");
+const StringTable = @import("../StringTable.zig");
 const StringHandle = StringTable.StringHandle;
 const std = @import("std");
 const assert = std.debug.assert;
