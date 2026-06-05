@@ -145,7 +145,7 @@ pub fn matchTokenRight(self: *Parser, token_type: Tokenizer.TokenType, offset: u
 }
 
 pub fn eof(self: *Parser) bool {
-    return self.tokens.peek().token_type == .eof;
+    return self.tokens.peek().type == .eof;
 }
 
 pub fn expectToken(self: *Parser, token_type: Tokenizer.TokenType) void {

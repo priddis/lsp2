@@ -1098,10 +1098,6 @@ pub const TokenType = enum {
     at,
     tilde,
 };
-const Modifiers = std.StaticStringMap(TokenType).initComptime(.{
-    .{ "l", .number_long },
-    .{ "L", .number_long },
-});
 
 const Constants = std.StaticStringMap(TokenType).initComptime(.{
     .{ "(", .lparen },

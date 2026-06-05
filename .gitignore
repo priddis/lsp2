@@ -1,4 +1,5 @@
 .zig-cache
 zig-out
 elasticsearch/
+CLAUDE.md
 openjdk-jdk11/

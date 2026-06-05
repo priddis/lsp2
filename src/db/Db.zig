@@ -10,44 +10,70 @@ strings: *StringTable,
 
 // Generation tracking for incremental updates
 current_generation: u32 = 1,
-file_generations: std.AutoHashMapUnmanaged(File.Index, u32) = .{},
+file_generations: std.AutoHashMapUnmanaged(File.Index, u32) = .empty,
 
 // Entity arrays
-files: std.ArrayListUnmanaged(File) = .{},
-packages: std.ArrayListUnmanaged(Package) = .{},
-classes: std.ArrayListUnmanaged(Class) = .{},
-methods: std.ArrayListUnmanaged(Method) = .{},
-fields: std.ArrayListUnmanaged(Field) = .{},
-parameters: std.ArrayListUnmanaged(Parameter) = .{},
-imports: std.ArrayListUnmanaged(Import) = .{},
-type_params: std.ArrayListUnmanaged(TypeParam) = .{},
+files: std.ArrayList(File) = .empty,
+packages: std.ArrayList(Package) = .empty,
+classes: std.ArrayList(Class) = .empty,
+methods: std.ArrayList(Method) = .empty,
+fields: std.ArrayList(Field) = .empty,
+parameters: std.ArrayList(Parameter) = .empty,
+imports: std.ArrayList(Import) = .empty,
+type_params: std.ArrayList(TypeParam) = .empty,
 
 // Shared storage for qualified name parts
-package_parts: std.ArrayListUnmanaged(StringHandle) = .{},
+package_parts: std.ArrayList(StringHandle) = .empty,
 
 // Reference tracking
-method_calls: std.ArrayListUnmanaged(MethodCall) = .{},
-field_refs: std.ArrayListUnmanaged(FieldRef) = .{},
-type_refs: std.ArrayListUnmanaged(TypeRef) = .{},
+method_calls: std.ArrayList(MethodCall) = .empty,
+field_refs: std.ArrayList(FieldRef) = .empty,
+type_refs: std.ArrayList(TypeRef) = .empty,
 
 // Indexes for fast lookup
-classes_by_package: std.AutoHashMapUnmanaged(Package.Index, Class.Slice) = .{},
-classes_by_file: std.AutoHashMapUnmanaged(File.Index, Class.Slice) = .{},
-methods_by_class: std.AutoHashMapUnmanaged(Class.Index, Method.Slice) = .{},
-
-// ============================================================================
-// Initialization
-// ============================================================================
+files_by_path: std.AutoHashMapUnmanaged(StringHandle, File.Index) = .empty,
+classes_by_package: std.AutoHashMapUnmanaged(Package.Index, Class.Slice) = .empty,
+classes_by_file: std.AutoHashMapUnmanaged(File.Index, Class.Slice) = .empty,
+methods_by_class: std.AutoHashMapUnmanaged(Class.Index, Method.Slice) = .empty,
 
 pub fn init(allocator: std.mem.Allocator, strings: *StringTable) Db {
-    var db = Db{
+    var db: Db = .{
         .allocator = allocator,
         .strings = strings,
     };
 
-    // Pre-populate well-known packages
-    _ = db.getOrCreatePackage(&.{}) catch return db; // default (unnamed) package at index 0
-    db.createJavaLangPackage() catch return db;
+    // Prepopulate empty package and java.lang
+    _ = db.getOrCreatePackage(&.{}) catch return db;
+
+    const java = db.strings.put("java") catch return db;
+    const lang = db.strings.put("lang") catch return db;
+
+    _ = db.getOrCreatePackage(&.{ java, lang }) catch return db;
+
+    // Pre-populate classes array with placeholders for reserved Class.Index values
+    // (none, unresolved, Object, String, ..., prim_void) so that user-defined classes
+    // get indices that don't collide with sentinels.
+    const reserved_count = Class.Index.reserved_count;
+    db.classes.ensureTotalCapacity(db.allocator, reserved_count) catch return db;
+    const placeholder: Class = .{
+        .name = .empty,
+        .package = .default,
+        .file = @enumFromInt(0),
+        .offset = 0,
+        .end_offset = 0,
+        .visibility = .public,
+        .flags = .{},
+        .superclass = .none,
+        .interfaces = .{ .offset = 0, .length = 0 },
+        .type_params = .{ .offset = 0, .length = 0 },
+        .enclosing = .none,
+        .methods = .{ .offset = 0, .length = 0 },
+        .fields = .{ .offset = 0, .length = 0 },
+        .inner_classes = .{ .offset = 0, .length = 0 },
+    };
+    for (0..reserved_count) |_| {
+        db.classes.appendAssumeCapacity(placeholder);
+    }
 
     return db;
 }
@@ -65,6 +91,7 @@ pub fn deinit(self: *Db) void {
     self.method_calls.deinit(self.allocator);
     self.field_refs.deinit(self.allocator);
     self.type_refs.deinit(self.allocator);
+    self.files_by_path.deinit(self.allocator);
     self.classes_by_package.deinit(self.allocator);
     self.classes_by_file.deinit(self.allocator);
     self.methods_by_class.deinit(self.allocator);
@@ -93,6 +120,7 @@ pub fn printMemoryStats(self: *const Db) void {
         .{ .name = "method_calls", .count = self.method_calls.items.len, .bytes = self.method_calls.capacity * @sizeOf(MethodCall) },
         .{ .name = "field_refs", .count = self.field_refs.items.len, .bytes = self.field_refs.capacity * @sizeOf(FieldRef) },
         .{ .name = "type_refs", .count = self.type_refs.items.len, .bytes = self.type_refs.capacity * @sizeOf(TypeRef) },
+        .{ .name = "files_by_path", .count = self.files_by_path.count(), .bytes = hashMapBytes(@TypeOf(self.files_by_path), self.files_by_path.capacity()) },
         .{ .name = "classes_by_package", .count = self.classes_by_package.count(), .bytes = hashMapBytes(@TypeOf(self.classes_by_package), self.classes_by_package.capacity()) },
         .{ .name = "classes_by_file", .count = self.classes_by_file.count(), .bytes = hashMapBytes(@TypeOf(self.classes_by_file), self.classes_by_file.capacity()) },
         .{ .name = "methods_by_class", .count = self.methods_by_class.count(), .bytes = hashMapBytes(@TypeOf(self.methods_by_class), self.methods_by_class.capacity()) },
@@ -232,18 +260,7 @@ pub fn isFieldRefValid(self: *const Db, ref: *const FieldRef) bool {
 
 /// Find an existing file by path, returning its index if found.
 pub fn findFileByPath(self: *const Db, path: StringHandle) ?File.Index {
-    for (self.files.items, 0..) |file, i| {
-        if (file.path == path) {
-            return @enumFromInt(i);
-        }
-    }
-    return null;
-}
-
-fn createJavaLangPackage(self: *Db) !void {
-    const java = try self.strings.put("java");
-    const lang = try self.strings.put("lang");
-    _ = try self.getOrCreatePackage(&.{ java, lang });
+    return self.files_by_path.get(path);
 }
 
 // ============================================================================
@@ -413,10 +430,13 @@ pub fn classMatchesImport(_: *const Db, class: Class, import_decl: Import) bool 
 pub fn addFile(self: *Db, file: File) !File.Index {
     const index: u32 = @intCast(self.files.items.len);
     try self.files.append(self.allocator, file);
-    return @enumFromInt(index);
+    const file_index: File.Index = @enumFromInt(index);
+    try self.files_by_path.put(self.allocator, file.path, file_index);
+    return file_index;
 }
 
 pub fn getFile(self: *const Db, index: File.Index) *const File {
+    std.debug.assert(index != .none);
     return &self.files.items[@intFromEnum(index)];
 }
 
@@ -504,7 +524,7 @@ pub const File = struct {
     top_level_classes: Class.Slice,
     last_modified: i64,
 
-    pub const Index = enum(u32) { _ };
+    pub const Index = enum(u32) { none = std.math.maxInt(u32), _ };
     pub const Slice = struct { offset: u32, length: u32 };
 };
 
@@ -602,6 +622,8 @@ pub const Class = struct {
         prim_char,
         prim_void,
         _,
+
+        pub const reserved_count: u32 = @intFromEnum(Index.prim_void) + 1;
     };
     pub const Slice = struct { offset: u32, length: u32 };
 };
@@ -690,7 +712,7 @@ pub const Parameter = struct {
 };
 
 pub const TypeParam = struct {
-    name: StringHandle, // e.g., "T", "E"
+    name: StringHandle,
     bounds: Class.Slice, // extends bounds
     offset: u32,
 
@@ -970,7 +992,7 @@ test "incremental indexing - invalidation filters stale entities" {
     _ = try db.addMethod(method_v1);
 
     // Verify class and method are valid
-    try std.testing.expect(db.isClassValid(&db.classes.items[0]));
+    try std.testing.expect(db.isClassValid(&db.classes.items[@intFromEnum(class_idx)]));
     try std.testing.expect(db.isMethodValid(&db.methods.items[0]));
 
     // Verify we can find the class
@@ -981,7 +1003,7 @@ test "incremental indexing - invalidation filters stale entities" {
     db.invalidateFile(file_index);
 
     // Old class and method should now be invalid (stale)
-    try std.testing.expect(!db.isClassValid(&db.classes.items[0]));
+    try std.testing.expect(!db.isClassValid(&db.classes.items[@intFromEnum(class_idx)]));
     try std.testing.expect(!db.isMethodValid(&db.methods.items[0]));
 
     // findClassInPackage should NOT find the stale class anymore
@@ -1029,11 +1051,11 @@ test "incremental indexing - invalidation filters stale entities" {
     _ = try db.addMethod(method_v2);
 
     // New class and method should be valid
-    try std.testing.expect(db.isClassValid(&db.classes.items[1]));
+    try std.testing.expect(db.isClassValid(&db.classes.items[@intFromEnum(class_idx_v2)]));
     try std.testing.expect(db.isMethodValid(&db.methods.items[1]));
 
     // Old ones are still invalid
-    try std.testing.expect(!db.isClassValid(&db.classes.items[0]));
+    try std.testing.expect(!db.isClassValid(&db.classes.items[@intFromEnum(class_idx)]));
     try std.testing.expect(!db.isMethodValid(&db.methods.items[0]));
 
     // findClassInPackage should find the NEW class
@@ -1041,9 +1063,9 @@ test "incremental indexing - invalidation filters stale entities" {
     try std.testing.expect(found_new != null);
     try std.testing.expectEqual(class_idx_v2, found_new.?);
 
-    // Total entities in arrays: 2 classes, 2 methods (old + new)
+    // Total entities in arrays: reserved + 2 classes, 2 methods (old + new)
     // But only 1 of each is valid
-    try std.testing.expectEqual(@as(usize, 2), db.classes.items.len);
+    try std.testing.expectEqual(@as(usize, Class.Index.reserved_count + 2), db.classes.items.len);
     try std.testing.expectEqual(@as(usize, 2), db.methods.items.len);
 
     var valid_classes: usize = 0;

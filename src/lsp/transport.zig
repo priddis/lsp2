@@ -1,184 +1,138 @@
 const std = @import("std");
 const types = @import("types.zig");
-const posix = std.posix;
-const system = std.posix.system;
+const log = std.log;
 
-pub const Transport = struct {
-    allocator: std.mem.Allocator,
-    read_buffer: std.ArrayList(u8),
-    line_buffer: [4096]u8 = undefined,
+allocator: std.mem.Allocator,
+io: std.Io,
 
-    pub fn init(allocator: std.mem.Allocator) Transport {
-        return .{
-            .allocator = allocator,
-            .read_buffer = .empty,
-        };
+// Caller must free with parsed.deinit().
+// `reader` must persist across calls so its buffered bytes (which may include
+// the start of the next message) are not dropped between messages.
+pub fn readMessage(gpa: std.mem.Allocator, reader: *std.Io.Reader) !std.json.Parsed(std.json.Value) {
+    // Read "Content-Length: N\r\n"
+    const header = try reader.takeDelimiterInclusive('\n');
+    const prefix = "Content-Length: ";
+    if (!std.mem.startsWith(u8, header, prefix)) return error.InvalidHeader;
+    const len_str = std.mem.trimEnd(u8, header[prefix.len..], "\r\n");
+    const content_length = try std.fmt.parseInt(usize, len_str, 10);
+
+    // Consume the blank separator line ("\r\n")
+    _ = try reader.takeDelimiterInclusive('\n');
+
+    // Read exactly content_length bytes — LSP bodies have no trailing newline
+    const body = try reader.readAlloc(gpa, content_length);
+    defer gpa.free(body);
+
+    return std.json.parseFromSlice(
+        std.json.Value,
+        gpa,
+        body,
+        .{ .allocate = .alloc_always },
+    );
+}
+
+pub fn sendResponse(io: std.Io, gpa: std.mem.Allocator, id: types.JsonRpcMessage.Id, result: anytype) !void {
+    var response: std.ArrayList(u8) = .empty;
+    defer response.deinit(gpa);
+
+    try response.appendSlice(gpa, "{\"jsonrpc\":\"2.0\",\"id\":");
+
+    switch (id) {
+        .integer => |i| try response.print(gpa, "{d}", .{i}),
+        .string => |s| try response.print(gpa, "{f}", .{std.json.fmt(s, .{})}),
     }
 
-    pub fn deinit(self: *Transport) void {
-        self.read_buffer.deinit(self.allocator);
-    }
+    try response.appendSlice(gpa, ",\"result\":");
+    try response.print(gpa, "{f}", .{std.json.fmt(result, .{})});
+    try response.appendSlice(gpa, "}");
 
-    /// Read a JSON-RPC message from stdin.
-    /// Returns the parsed JSON value. Caller must free with parsed.deinit().
-    pub fn readMessage(self: *Transport) !std.json.Parsed(std.json.Value) {
-        // Read headers
-        var content_length: ?usize = null;
+    try send(io, response.items);
+}
 
-        while (true) {
-            const line = try self.readLine();
+/// Send an error response.
+pub fn sendError(io: std.Io, gpa: std.mem.Allocator, id: ?types.JsonRpcMessage.Id, code: i32, message: []const u8) !void {
+    var response: std.ArrayList(u8) = .empty;
+    defer response.deinit(gpa);
 
-            if (line.len == 0) {
-                // Empty line marks end of headers
-                break;
-            }
+    try response.appendSlice(gpa, "{\"jsonrpc\":\"2.0\",\"id\":");
 
-            // Parse Content-Length header
-            if (std.mem.startsWith(u8, line, "Content-Length: ")) {
-                const value = line["Content-Length: ".len..];
-                content_length = try std.fmt.parseInt(usize, value, 10);
-            }
-            // Ignore other headers (Content-Type, etc.)
+    if (id) |i| {
+        switch (i) {
+            .integer => |n| try response.print(gpa, "{d}", .{n}),
+            .string => |s| try response.print(gpa, "{f}", .{std.json.fmt(s, .{})}),
         }
-
-        const length = content_length orelse return error.MissingContentLength;
-
-        // Read body
-        self.read_buffer.clearRetainingCapacity();
-        try self.read_buffer.resize(self.allocator, length);
-
-        var total_read: usize = 0;
-        while (total_read < length) {
-            const n = try posix.read(posix.STDIN_FILENO, self.read_buffer.items[total_read..]);
-            if (n == 0) return error.EndOfStream;
-            total_read += n;
-        }
-
-        // Parse JSON
-        return std.json.parseFromSlice(
-            std.json.Value,
-            self.allocator,
-            self.read_buffer.items,
-            .{ .allocate = .alloc_always },
-        );
+    } else {
+        try response.appendSlice(gpa, "null");
     }
 
-    fn readLine(self: *Transport) ![]const u8 {
-        var pos: usize = 0;
+    try response.appendSlice(gpa, ",\"error\":{\"code\":");
+    try response.print(gpa, "{d}", .{code});
+    try response.appendSlice(gpa, ",\"message\":");
+    try response.print(gpa, "{f}", .{std.json.fmt(message, .{})});
+    try response.appendSlice(gpa, "}}");
 
-        while (pos < self.line_buffer.len - 1) {
-            var buf: [1]u8 = undefined;
-            const n = try posix.read(posix.STDIN_FILENO, &buf);
-            if (n == 0) return error.EndOfStream;
+    try send(io, response.items);
+}
 
-            const c = buf[0];
-            if (c == '\n') {
-                // Strip trailing \r if present
-                const end = if (pos > 0 and self.line_buffer[pos - 1] == '\r') pos - 1 else pos;
-                return self.line_buffer[0..end];
-            }
+pub fn sendNullResponse(io: std.Io, gpa: std.mem.Allocator, id: types.JsonRpcMessage.Id) !void {
+    var response: std.ArrayList(u8) = .empty;
+    defer response.deinit(gpa);
 
-            self.line_buffer[pos] = c;
-            pos += 1;
-        }
+    try response.appendSlice(gpa, "{\"jsonrpc\":\"2.0\",\"id\":");
 
-        return error.LineTooLong;
+    switch (id) {
+        .integer => |i| try response.print(gpa, "{d}", .{i}),
+        .string => |s| try response.print(gpa, "{f}", .{std.json.fmt(s, .{})}),
     }
 
-    fn sysWrite(buf: []const u8) !void {
-        var written: usize = 0;
-        while (written < buf.len) {
-            const rc = system.write(posix.STDOUT_FILENO, buf[written..].ptr, buf.len - written);
-            if (rc < 0) return error.WriteError;
-            written += @intCast(rc);
-        }
+    try response.appendSlice(gpa, ",\"result\":null}");
+
+    try send(io, response.items);
+}
+
+pub fn sendNotification(io: std.Io, gpa: std.mem.Allocator, method: []const u8, params: anytype) !void {
+    var response: std.ArrayList(u8) = .empty;
+    defer response.deinit(gpa);
+
+    try response.appendSlice(gpa, "{\"jsonrpc\":\"2.0\",\"method\":");
+    try response.print(gpa, "{f}", .{std.json.fmt(method, .{})});
+
+    const T = @TypeOf(params);
+    if (T != @TypeOf(null) and T != void) {
+        try response.appendSlice(gpa, ",\"params\":");
+        try response.print(gpa, "{f}", .{std.json.fmt(params, .{})});
     }
 
-    /// Send a JSON-RPC response.
-    pub fn sendResponse(self: *Transport, id: types.JsonRpcMessage.Id, result: anytype) !void {
-        var response: std.ArrayList(u8) = .empty;
-        defer response.deinit(self.allocator);
+    try response.appendSlice(gpa, "}");
 
-        try response.appendSlice(self.allocator, "{\"jsonrpc\":\"2.0\",\"id\":");
+    try send(io, response.items);
+}
 
-        switch (id) {
-            .integer => |i| try response.print(self.allocator, "{d}", .{i}),
-            .string => |s| try response.print(self.allocator, "{f}", .{std.json.fmt(s, .{})}),
-        }
+fn send(io: std.Io, content: []const u8) !void {
+    var header_buf: [64]u8 = undefined;
+    const header = std.fmt.bufPrint(&header_buf, "Content-Length: {d}\r\n\r\n", .{content.len}) catch unreachable;
 
-        try response.appendSlice(self.allocator, ",\"result\":");
-        try response.print(self.allocator, "{f}", .{std.json.fmt(result, .{})});
-        try response.appendSlice(self.allocator, "}");
+    var write_buf: [1024]u8 = undefined;
+    var stdout_writer = std.Io.File.stdout().writer(io, &write_buf);
+    const writer = &stdout_writer.interface;
+    try writer.writeAll(header);
+    try writer.writeAll(content);
+    try writer.flush();
+}
 
-        try self.writeRaw(response.items);
-    }
+// Prepends LSP `Content-Length`  Caller owns the returned slice.
+pub fn lspRequest(gpa: std.mem.Allocator, json: []const u8) []u8 {
+    return std.fmt.allocPrint(gpa, "Content-Length: {d}\r\n\r\n{s}", .{ json.len, json }) catch unreachable;
+}
 
-    /// Send an error response.
-    pub fn sendError(self: *Transport, id: ?types.JsonRpcMessage.Id, code: i32, message: []const u8) !void {
-        var response: std.ArrayList(u8) = .empty;
-        defer response.deinit(self.allocator);
+const expect = std.testing.expect;
 
-        try response.appendSlice(self.allocator, "{\"jsonrpc\":\"2.0\",\"id\":");
-
-        if (id) |i| {
-            switch (i) {
-                .integer => |n| try response.print(self.allocator, "{d}", .{n}),
-                .string => |s| try response.print(self.allocator, "{f}", .{std.json.fmt(s, .{})}),
-            }
-        } else {
-            try response.appendSlice(self.allocator, "null");
-        }
-
-        try response.appendSlice(self.allocator, ",\"error\":{\"code\":");
-        try response.print(self.allocator, "{d}", .{code});
-        try response.appendSlice(self.allocator, ",\"message\":");
-        try response.print(self.allocator, "{f}", .{std.json.fmt(message, .{})});
-        try response.appendSlice(self.allocator, "}}");
-
-        try self.writeRaw(response.items);
-    }
-
-    /// Send a null response.
-    pub fn sendNullResponse(self: *Transport, id: types.JsonRpcMessage.Id) !void {
-        var response: std.ArrayList(u8) = .empty;
-        defer response.deinit(self.allocator);
-
-        try response.appendSlice(self.allocator, "{\"jsonrpc\":\"2.0\",\"id\":");
-
-        switch (id) {
-            .integer => |i| try response.print(self.allocator, "{d}", .{i}),
-            .string => |s| try response.print(self.allocator, "{f}", .{std.json.fmt(s, .{})}),
-        }
-
-        try response.appendSlice(self.allocator, ",\"result\":null}");
-
-        try self.writeRaw(response.items);
-    }
-
-    /// Send a notification (no response expected).
-    pub fn sendNotification(self: *Transport, method: []const u8, params: anytype) !void {
-        var response: std.ArrayList(u8) = .empty;
-        defer response.deinit(self.allocator);
-
-        try response.appendSlice(self.allocator, "{\"jsonrpc\":\"2.0\",\"method\":");
-        try response.print(self.allocator, "{f}", .{std.json.fmt(method, .{})});
-
-        const T = @TypeOf(params);
-        if (T != @TypeOf(null) and T != void) {
-            try response.appendSlice(self.allocator, ",\"params\":");
-            try response.print(self.allocator, "{f}", .{std.json.fmt(params, .{})});
-        }
-
-        try response.appendSlice(self.allocator, "}");
-
-        try self.writeRaw(response.items);
-    }
-
-    fn writeRaw(_: *Transport, content: []const u8) !void {
-        var header_buf: [64]u8 = undefined;
-        const header = std.fmt.bufPrint(&header_buf, "Content-Length: {d}\r\n\r\n", .{content.len}) catch unreachable;
-
-        try sysWrite(header);
-        try sysWrite(content);
-    }
-};
+test "init lsp request" {
+    const req = lspRequest(std.testing.allocator, "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":1,\"params\":{\"trace\":\"off\",\"processId\":2729,\"capabilities\":[],\"workspaceFolders\":null,\"rootUri\":null,\"rootPath\":null,\"clientInfo\":{\"version\":\"0.10.0-dev+Homebrew\",\"name\":\"Neovim\"}}}\n");
+    var reader = std.Io.Reader.fixed(req);
+    const parsed = try readMessage(std.testing.allocator, &reader);
+    const jsonrpc = parsed.value.object.get("jsonrpc") orelse @panic("Missing process Id");
+    try std.testing.expectEqualStrings("2.0", jsonrpc.string);
+    parsed.deinit();
+    std.testing.allocator.free(req);
+}

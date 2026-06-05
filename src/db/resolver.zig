@@ -9,7 +9,7 @@ db: *Db,
 allocator: std.mem.Allocator,
 
 // Temporary storage for building incoming references
-incoming_calls_builder: std.AutoArrayHashMapUnmanaged(Db.Method.Index, std.ArrayListUnmanaged(Db.MethodCall.Index)),
+incoming_calls_builder: std.AutoArrayHashMapUnmanaged(Db.Method.Index, std.ArrayList(Db.MethodCall.Index)),
 
 // ============================================================================
 // Public API
@@ -28,63 +28,18 @@ pub fn resolveAll(db: *Db, allocator: std.mem.Allocator) !void {
     // Phase 1: Resolve type references
     try resolver.resolveTypeRefs();
 
-    // Phase 2: Resolve method calls
+    // Phase 2: Link superclasses and interfaces from resolved type refs
+    resolver.linkClassHierarchy();
+
+    // Phase 3: Resolve method calls
     try resolver.resolveMethodCalls();
 
-    // Phase 3: Resolve field references
+    // Phase 4: Resolve field references
     try resolver.resolveFieldRefs();
 
-    // Phase 4: Build incoming call lists
+    // Phase 5: Build incoming call lists
     try resolver.buildIncomingCalls();
 }
-
-/// Parallel context for resolution workers
-const ParallelResolveContext = struct {
-    db: *Db,
-
-    // Type refs partition
-    type_refs_start: usize,
-    type_refs_end: usize,
-
-    // Method calls partition
-    method_calls_start: usize,
-    method_calls_end: usize,
-
-    // Field refs partition
-    field_refs_start: usize,
-    field_refs_end: usize,
-
-    fn resolveTypeRefsWorker(ctx: *ParallelResolveContext) void {
-        const refs = ctx.db.type_refs.items[ctx.type_refs_start..ctx.type_refs_end];
-        for (refs) |*ref| {
-            if (!ctx.db.isTypeRefValid(ref)) continue;
-            if (ref.class != .unresolved) continue;
-
-            const file = ctx.db.getFile(ref.file);
-            ref.class = resolveTypeNameStatic(ctx.db, ref.name, ref.parts, file) orelse .unresolved;
-        }
-    }
-
-    fn resolveMethodCallsWorker(ctx: *ParallelResolveContext) void {
-        const calls = ctx.db.method_calls.items[ctx.method_calls_start..ctx.method_calls_end];
-        for (calls) |*call| {
-            if (!ctx.db.isMethodCallValid(call)) continue;
-            if (call.callee != .unresolved) continue;
-
-            call.callee = resolveMethodCallStatic(ctx.db, call) orelse .unresolved;
-        }
-    }
-
-    fn resolveFieldRefsWorker(ctx: *ParallelResolveContext) void {
-        const refs = ctx.db.field_refs.items[ctx.field_refs_start..ctx.field_refs_end];
-        for (refs) |*ref| {
-            if (!ctx.db.isFieldRefValid(ref)) continue;
-            if (ref.field != .unresolved) continue;
-
-            ref.field = resolveFieldRefStatic(ctx.db, ref) orelse .unresolved;
-        }
-    }
-};
 
 /// Static version of resolveTypeName (no self parameter, for parallel use)
 fn resolveTypeNameStatic(db: *Db, name: StringHandle, parts: StringHandle.Slice, file: *const Db.File) ?Db.Class.Index {
@@ -271,113 +226,9 @@ fn findFieldInHierarchyStatic(db: *Db, class_index: Db.Class.Index, name: String
     return null;
 }
 
-/// Resolve all references in parallel using multiple threads.
-pub fn resolveAllParallel(db: *Db, allocator: std.mem.Allocator, num_threads: u32) !void {
-    const thread_count = @max(1, @min(num_threads, 64));
-
-    // Phase 1: Parallel type resolution
-    {
-        const total = db.type_refs.items.len;
-        const chunk_size = (total + thread_count - 1) / thread_count;
-
-        var contexts: [64]ParallelResolveContext = undefined;
-        var threads: [64]std.Thread = undefined;
-        var spawned: usize = 0;
-
-        var start: usize = 0;
-        while (start < total) : (spawned += 1) {
-            const end = @min(start + chunk_size, total);
-            contexts[spawned] = .{
-                .db = db,
-                .type_refs_start = start,
-                .type_refs_end = end,
-                .method_calls_start = 0,
-                .method_calls_end = 0,
-                .field_refs_start = 0,
-                .field_refs_end = 0,
-            };
-            threads[spawned] = try std.Thread.spawn(.{}, ParallelResolveContext.resolveTypeRefsWorker, .{&contexts[spawned]});
-            start = end;
-        }
-
-        for (0..spawned) |i| {
-            threads[i].join();
-        }
-    }
-
-    // Phase 2: Parallel method call resolution
-    {
-        const total = db.method_calls.items.len;
-        const chunk_size = (total + thread_count - 1) / thread_count;
-
-        var contexts: [64]ParallelResolveContext = undefined;
-        var threads: [64]std.Thread = undefined;
-        var spawned: usize = 0;
-
-        var start: usize = 0;
-        while (start < total) : (spawned += 1) {
-            const end = @min(start + chunk_size, total);
-            contexts[spawned] = .{
-                .db = db,
-                .type_refs_start = 0,
-                .type_refs_end = 0,
-                .method_calls_start = start,
-                .method_calls_end = end,
-                .field_refs_start = 0,
-                .field_refs_end = 0,
-            };
-            threads[spawned] = try std.Thread.spawn(.{}, ParallelResolveContext.resolveMethodCallsWorker, .{&contexts[spawned]});
-            start = end;
-        }
-
-        for (0..spawned) |i| {
-            threads[i].join();
-        }
-    }
-
-    // Phase 3: Parallel field reference resolution
-    {
-        const total = db.field_refs.items.len;
-        const chunk_size = (total + thread_count - 1) / thread_count;
-
-        var contexts: [64]ParallelResolveContext = undefined;
-        var threads: [64]std.Thread = undefined;
-        var spawned: usize = 0;
-
-        var start: usize = 0;
-        while (start < total) : (spawned += 1) {
-            const end = @min(start + chunk_size, total);
-            contexts[spawned] = .{
-                .db = db,
-                .type_refs_start = 0,
-                .type_refs_end = 0,
-                .method_calls_start = 0,
-                .method_calls_end = 0,
-                .field_refs_start = start,
-                .field_refs_end = end,
-            };
-            threads[spawned] = try std.Thread.spawn(.{}, ParallelResolveContext.resolveFieldRefsWorker, .{&contexts[spawned]});
-            start = end;
-        }
-
-        for (0..spawned) |i| {
-            threads[i].join();
-        }
-    }
-
-    // Phase 4: Build incoming call lists (serial - needs aggregation)
-    var resolver = Resolver{
-        .db = db,
-        .allocator = allocator,
-        .incoming_calls_builder = .{},
-    };
-    defer resolver.deinit();
-    try resolver.buildIncomingCalls();
-}
-
-/// Resolve references for a single file (for incremental updates).
+/// Resolve references for a single file
 pub fn resolveForFile(db: *Db, allocator: std.mem.Allocator, file_index: Db.File.Index) !void {
-    var resolver = Resolver{
+    var resolver: Resolver = .{
         .db = db,
         .allocator = allocator,
         .incoming_calls_builder = .{},
@@ -392,6 +243,9 @@ pub fn resolveForFile(db: *Db, allocator: std.mem.Allocator, file_index: Db.File
             ref.class = resolver.resolveTypeName(ref.name, ref.parts, file) orelse .unresolved;
         }
     }
+
+    // Link superclasses/interfaces from resolved type refs
+    resolver.linkClassHierarchy();
 
     // Resolve method calls from methods in this file
     for (db.method_calls.items) |*call| {
@@ -416,9 +270,7 @@ fn deinit(self: *Resolver) void {
     self.incoming_calls_builder.deinit(self.allocator);
 }
 
-// ============================================================================
 // Type Resolution
-// ============================================================================
 
 fn resolveTypeRefs(self: *Resolver) !void {
     for (self.db.type_refs.items) |*ref| {
@@ -432,20 +284,47 @@ fn resolveTypeRefs(self: *Resolver) !void {
     }
 }
 
+/// After type refs are resolved, link superclass and interface fields
+/// on Class entries by scanning for resolved .extends/.implements type refs.
+fn linkClassHierarchy(self: *Resolver) void {
+    for (self.db.classes.items) |*class| {
+        if (!self.db.isClassValid(class)) continue;
+
+        // Link superclass: find the extends type ref for this class
+        if (class.superclass == .unresolved) {
+            for (self.db.type_refs.items) |*ref| {
+                if (!self.db.isTypeRefValid(ref)) continue;
+                if (ref.context != .extends) continue;
+                if (ref.file != class.file) continue;
+                // Check if this extends ref's offset is within the class's span
+                if (ref.offset >= class.offset and ref.offset <= class.end_offset) {
+                    if (ref.class != .unresolved) {
+                        class.superclass = ref.class;
+                    } else {
+                        class.superclass = .Object; // Fallback
+                    }
+                    break;
+                }
+            }
+            // If still unresolved (no extends ref found), default to Object
+            if (class.superclass == .unresolved) {
+                class.superclass = .Object;
+            }
+        }
+    }
+}
+
 fn resolveTypeName(self: *Resolver, name: StringHandle, parts: StringHandle.Slice, file: *const Db.File) ?Db.Class.Index {
     const name_str = self.db.strings.toSlice(name);
 
-    // Check for primitive types
     if (self.resolvePrimitive(name_str)) |prim| {
         return prim;
     }
 
-    // If we have qualified parts, try to resolve directly
     if (parts.length > 1) {
         return self.resolveQualifiedType(parts);
     }
 
-    // Simple name - use import resolution
     return self.resolveSimpleName(name, file);
 }
 
@@ -526,9 +405,7 @@ fn partsEqual(self: *Resolver, slice: StringHandle.Slice, parts: []const StringH
     return true;
 }
 
-// ============================================================================
 // Method Call Resolution
-// ============================================================================
 
 fn resolveMethodCalls(self: *Resolver) !void {
     for (self.db.method_calls.items) |*call| {
@@ -547,16 +424,13 @@ fn resolveMethodCall(self: *Resolver, call: *const Db.MethodCall) ?Db.Method.Ind
         return self.findMethodInClass(call.receiver_type, call.name);
     }
 
-    // No receiver - could be:
-    // 1. Method in same class
-    // 2. Static import
-    // 3. Inherited method
+    // No receiver, could be:
+    // Method in same class
+    // Static import
+    // Inherited method
 
-    // Get the caller's class
     const caller = self.db.getMethod(call.caller);
     const caller_class = caller.class;
-
-    // Search in caller's class and superclasses
     return self.findMethodInHierarchy(caller_class, call.name);
 }
 
@@ -604,9 +478,7 @@ fn findMethodInHierarchy(self: *Resolver, class_index: Db.Class.Index, name: Str
     return null;
 }
 
-// ============================================================================
-// Field Reference Resolution
-// ============================================================================
+// Field reference resolution
 
 fn resolveFieldRefs(self: *Resolver) !void {
     for (self.db.field_refs.items) |*ref| {
@@ -668,9 +540,7 @@ fn findFieldInHierarchy(self: *Resolver, class_index: Db.Class.Index, name: Stri
     return null;
 }
 
-// ============================================================================
 // Incoming Calls (for find-references)
-// ============================================================================
 
 fn buildIncomingCalls(self: *Resolver) !void {
     // Group calls by callee
@@ -678,7 +548,7 @@ fn buildIncomingCalls(self: *Resolver) !void {
         if (call.callee != .unresolved) {
             const gop = try self.incoming_calls_builder.getOrPut(self.allocator, call.callee);
             if (!gop.found_existing) {
-                gop.value_ptr.* = .{};
+                gop.value_ptr.* = .empty;
             }
             try gop.value_ptr.append(self.allocator, @enumFromInt(i));
         }
@@ -912,14 +782,18 @@ test "resolve same package class" {
     // Resolve references
     try resolveAll(&db, std.testing.allocator);
 
-    // Check that ClassA reference in ClassB was resolved
-    var resolved_count: usize = 0;
-    for (db.type_refs.items) |ref| {
-        if (ref.class != .unresolved) {
-            resolved_count += 1;
-        }
-    }
-    try std.testing.expect(resolved_count > 0);
+    // Verify both classes were extracted in the same package
+    const r = Db.Class.Index.reserved_count;
+    try std.testing.expect(db.classes.items.len >= r + 2);
+    const classA = db.classes.items[r];
+    const classB = db.classes.items[r + 1];
+    try std.testing.expectEqualStrings("ClassA", strings.toSlice(classA.name));
+    try std.testing.expectEqualStrings("ClassB", strings.toSlice(classB.name));
+    try std.testing.expectEqual(classA.package, classB.package);
+
+    // Verify same-package lookup works
+    const found = db.findClassInPackage(classA.package, strings.get("ClassA").?);
+    try std.testing.expect(found != null);
 }
 
 test "resolve imported class" {

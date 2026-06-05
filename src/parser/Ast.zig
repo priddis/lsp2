@@ -17,7 +17,7 @@ children_lengths: std.AutoHashMapUnmanaged(NodeIndex, u32),
 // String deduplication
 string_table: *const StringTable,
 // Parse errors collected during parsing
-parse_errors: std.ArrayListUnmanaged(Parser.ParseError),
+parse_errors: std.ArrayList(Parser.ParseError),
 
 pub fn init(allocator: std.mem.Allocator, string_table: *StringTable) Ast {
     return .{
@@ -29,7 +29,7 @@ pub fn init(allocator: std.mem.Allocator, string_table: *StringTable) Ast {
     };
 }
 
-pub fn print(self: *Ast, writer: *std.Io.Writer) !void {
+pub fn print(self: *const Ast, writer: *std.Io.Writer) !void {
     if (self.nodes.len == 0) return;
     var index: usize = 0;
     while (index < self.nodes.len) {
@@ -37,7 +37,7 @@ pub fn print(self: *Ast, writer: *std.Io.Writer) !void {
     }
 }
 
-fn printNode(self: *Ast, writer: *std.Io.Writer, index: usize, indent: usize) !usize {
+fn printNode(self: *const Ast, writer: *std.Io.Writer, index: usize, indent: usize) !usize {
     if (index >= self.nodes.len) return index;
 
     const node = self.nodes.get(index);
@@ -70,10 +70,10 @@ pub fn deinit(self: *Ast) void {
     self.parse_errors.deinit(self.allocator);
 }
 
-pub fn peekTagLeft(self: *Ast, node_index: NodeIndex) Tag {
+pub fn peekTagLeft(self: *const Ast, node_index: NodeIndex) Tag {
     return self.nodes.items(.tag)[@intFromEnum(node_index - 1)];
 }
-pub fn peekTagRight(self: *Ast, node_index: NodeIndex) Tag {
+pub fn peekTagRight(self: *const Ast, node_index: NodeIndex) Tag {
     return self.nodes.items(.tag)[@intFromEnum(node_index + 1)];
 }
 pub fn getTag(self: *const Ast, node_index: NodeIndex) Tag {
@@ -82,11 +82,11 @@ pub fn getTag(self: *const Ast, node_index: NodeIndex) Tag {
 pub fn getText(self: *const Ast, node_index: NodeIndex) StringHandle {
     return self.nodes.items(.text)[@intFromEnum(node_index)];
 }
-pub fn getOffset(self: *Ast, node_index: NodeIndex) u32 {
+pub fn getOffset(self: *const Ast, node_index: NodeIndex) u32 {
     return self.nodes.items(.offset)[@intFromEnum(node_index)];
 }
 
-pub fn last(self: *Ast) NodeIndex {
+pub fn last(self: *const Ast) NodeIndex {
     return @enumFromInt(self.nodes.len - 1);
 }
 
@@ -96,7 +96,7 @@ pub fn last(self: *Ast) NodeIndex {
 
 /// Find the parent of a node by scanning backwards to find a node whose
 /// children span includes the target node.
-pub fn getParent(self: *Ast, target: NodeIndex) NodeIndex {
+pub fn getParent(self: *const Ast, target: NodeIndex) NodeIndex {
     const targetIdx = @intFromEnum(target);
     if (targetIdx == 0) return .none;
 
@@ -125,13 +125,13 @@ pub fn getParent(self: *Ast, target: NodeIndex) NodeIndex {
 
 /// Get the index of the last node in this node's subtree.
 /// If the node has no children, returns the node itself.
-pub fn getSubtreeEnd(self: *Ast, node: NodeIndex) NodeIndex {
+pub fn getSubtreeEnd(self: *const Ast, node: NodeIndex) NodeIndex {
     const count = self.children_lengths.get(node) orelse 0;
     return @enumFromInt(@intFromEnum(node) + count);
 }
 
 /// Check if ancestor contains descendant in its subtree.
-pub fn nodeContains(self: *Ast, ancestor: NodeIndex, descendant: NodeIndex) bool {
+pub fn nodeContains(self: *const Ast, ancestor: NodeIndex, descendant: NodeIndex) bool {
     const ancestorIdx = @intFromEnum(ancestor);
     const descendantIdx = @intFromEnum(descendant);
 
@@ -142,7 +142,7 @@ pub fn nodeContains(self: *Ast, ancestor: NodeIndex, descendant: NodeIndex) bool
 }
 
 /// Get the next sibling of a node, or .none if this is the last child.
-pub fn getNextSibling(self: *Ast, node: NodeIndex) NodeIndex {
+pub fn getNextSibling(self: *const Ast, node: NodeIndex) NodeIndex {
     const subtreeEnd = @intFromEnum(self.getSubtreeEnd(node));
     const nextIdx = subtreeEnd + 1;
 
@@ -169,7 +169,7 @@ pub fn getNextSibling(self: *Ast, node: NodeIndex) NodeIndex {
 }
 
 /// Get the previous sibling of a node, or .none if this is the first child.
-pub fn getPrevSibling(self: *Ast, node: NodeIndex) NodeIndex {
+pub fn getPrevSibling(self: *const Ast, node: NodeIndex) NodeIndex {
     const nodeIdx = @intFromEnum(node);
     if (nodeIdx == 0) return .none;
 
@@ -226,7 +226,7 @@ pub fn findNodeAtOffset(self: *const Ast, offset: u32) NodeIndex {
 }
 
 /// Find the nearest ancestor (including self) matching any of the given tags.
-pub fn findEnclosingOfType(self: *Ast, node: NodeIndex, tags: []const Tag) NodeIndex {
+pub fn findEnclosingOfType(self: *const Ast, node: NodeIndex, tags: []const Tag) NodeIndex {
     var current: NodeIndex = node;
 
     while (current != .none) {
@@ -241,7 +241,7 @@ pub fn findEnclosingOfType(self: *Ast, node: NodeIndex, tags: []const Tag) NodeI
 }
 
 /// Find the enclosing method of a node.
-pub fn findEnclosingMethod(self: *Ast, node: NodeIndex) NodeIndex {
+pub fn findEnclosingMethod(self: *const Ast, node: NodeIndex) NodeIndex {
     var current: NodeIndex = node;
 
     while (current != .none) {
@@ -255,7 +255,7 @@ pub fn findEnclosingMethod(self: *Ast, node: NodeIndex) NodeIndex {
 }
 
 /// Find the enclosing class of a node.
-pub fn findEnclosingClass(self: *Ast, node: NodeIndex) NodeIndex {
+pub fn findEnclosingClass(self: *const Ast, node: NodeIndex) NodeIndex {
     var current: NodeIndex = node;
 
     while (current != .none) {
@@ -270,7 +270,7 @@ pub fn findEnclosingClass(self: *Ast, node: NodeIndex) NodeIndex {
 
 /// Iterator over the direct children of a node.
 pub const ChildIterator = struct {
-    ast: *Ast,
+    ast: *const Ast,
     current: u32,
     end: u32,
 
@@ -302,7 +302,7 @@ pub const ChildIterator = struct {
 };
 
 /// Get an iterator over the direct children of a node.
-pub fn children(self: *Ast, parent: NodeIndex) ChildIterator {
+pub fn children(self: *const Ast, parent: NodeIndex) ChildIterator {
     const count = self.children_lengths.get(parent) orelse 0;
     return .{
         .ast = self,
@@ -313,7 +313,7 @@ pub fn children(self: *Ast, parent: NodeIndex) ChildIterator {
 
 /// Iterator that walks up the tree from a node to the root.
 pub const AncestorIterator = struct {
-    ast: *Ast,
+    ast: *const Ast,
     current: NodeIndex,
 
     pub fn next(self: *AncestorIterator) ?NodeIndex {
@@ -335,7 +335,7 @@ pub const AncestorIterator = struct {
 
 /// Get an iterator that walks up from a node through its ancestors.
 /// The first call to next() returns the node itself.
-pub fn ancestors(self: *Ast, node: NodeIndex) AncestorIterator {
+pub fn ancestors(self: *const Ast, node: NodeIndex) AncestorIterator {
     return .{
         .ast = self,
         .current = node,
@@ -343,7 +343,7 @@ pub fn ancestors(self: *Ast, node: NodeIndex) AncestorIterator {
 }
 
 /// Get all ancestors as a slice (from node up to root, caller owns memory).
-pub fn getAncestorSlice(self: *Ast, node: NodeIndex, allocator: std.mem.Allocator) ![]NodeIndex {
+pub fn getAncestorSlice(self: *const Ast, node: NodeIndex, allocator: std.mem.Allocator) ![]NodeIndex {
     var list = std.ArrayList(NodeIndex).init(allocator);
     var iter = self.ancestors(node);
     while (iter.next()) |ancestor| {
@@ -353,7 +353,7 @@ pub fn getAncestorSlice(self: *Ast, node: NodeIndex, allocator: std.mem.Allocato
 }
 
 /// Get the number of direct children of a node.
-pub fn getChildCount(self: *Ast, node: NodeIndex) u32 {
+pub fn getChildCount(self: *const Ast, node: NodeIndex) u32 {
     // Note: children_lengths stores total descendants, not direct children
     // To get direct child count, we need to iterate
     var iter = self.children(node);
@@ -365,7 +365,7 @@ pub fn getChildCount(self: *Ast, node: NodeIndex) u32 {
 }
 
 /// Get the depth of a node (0 for root nodes).
-pub fn getDepth(self: *Ast, node: NodeIndex) u32 {
+pub fn getDepth(self: *const Ast, node: NodeIndex) u32 {
     var depth: u32 = 0;
     var current = self.getParent(node);
     while (current != .none) {
@@ -373,62 +373,6 @@ pub fn getDepth(self: *Ast, node: NodeIndex) u32 {
         current = self.getParent(current);
     }
     return depth;
-}
-
-/// Iterate all methods of a class node
-/// classNodeIndex: the index of a class declaration node
-/// methodFn: called for each method with its index
-fn iterateClassMethods(
-    ast: *Ast,
-    classNodeIndex: Ast.NodeIndex,
-    methodFn: fn (Ast.NodeIndex) void,
-) !void {
-    const classTag = ast.getTag(classNodeIndex);
-
-    // Verify this is actually a class declaration
-    if (!isClassDecl(classTag)) {
-        return error.NotAClass;
-    }
-
-    // Get the number of direct children of this class
-    const childrenCount = ast.children_lengths.get(classNodeIndex) orelse 0;
-    const childStart = @intFromEnum(classNodeIndex);
-    const childEnd = childStart + childrenCount;
-
-    // Iterate through children
-    for (childStart..childEnd) |i| {
-        const tag = ast.peekTagRight();
-
-        if (isMethodDecl(tag)) {
-            try methodFn(@enumFromInt(i));
-        }
-
-        // Skip over this node's subtree if it has children
-        const nodeChildrenCount = ast.children_lengths.get(@enumFromInt(i)) orelse 0;
-        i += 1 + nodeChildrenCount;
-    }
-}
-
-/// Find the parent method of a given node
-/// Returns the index of the parent method, or .none if the node has no method ancestor
-fn findParentMethod(ast: *Ast, targetIdx: Ast.NodeIndex) Ast.NodeIndex {
-    const target: u32 = @intFromEnum(targetIdx);
-    var idx: i64 = @intCast(target - 1);
-
-    while (idx >= 0) : (idx -= 1) {
-        const nodeIdx: u32 = @intCast(idx);
-        const childCount = ast.children_lengths.get(@enumFromInt(nodeIdx)) orelse 0;
-
-        // If this node's children span the target node
-        if (nodeIdx < target and target <= nodeIdx + childCount) {
-            const tag = ast.nodes.items(.tag)[nodeIdx];
-            if (isMethodDecl(tag)) {
-                return @enumFromInt(nodeIdx);
-            }
-        }
-    }
-
-    return .none;
 }
 
 fn isClassDecl(tag: Ast.Tag) bool {
@@ -617,7 +561,7 @@ pub const MethodDef = struct {
 
 /// Query all class definitions (name and offset) from the AST.
 /// Caller owns the returned slice and must free it with the same allocator.
-pub fn queryClassDefs(self: *Ast, allocator: std.mem.Allocator) ![]ClassDef {
+pub fn queryClassDefs(self: *const Ast, allocator: std.mem.Allocator) ![]ClassDef {
     var classes = std.ArrayList(ClassDef).init(allocator);
     errdefer classes.deinit();
 
@@ -640,7 +584,7 @@ pub fn queryClassDefs(self: *Ast, allocator: std.mem.Allocator) ![]ClassDef {
 
 /// Query all method definitions (name and offset) from the AST.
 /// Caller owns the returned slice and must free it with the same allocator.
-pub fn queryMethodDefs(self: *Ast, allocator: std.mem.Allocator) ![]MethodDef {
+pub fn queryMethodDefs(self: *const Ast, allocator: std.mem.Allocator) ![]MethodDef {
     var methods = std.ArrayList(MethodDef).init(allocator);
     errdefer methods.deinit();
 
@@ -665,3 +609,217 @@ const StringTable = @import("../StringTable.zig");
 const StringHandle = StringTable.StringHandle;
 const std = @import("std");
 const assert = std.debug.assert;
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+fn parseTestAst(source: [:0]const u8, string_table: *StringTable, allocator: std.mem.Allocator) !Ast {
+    return Parser.parse(source, string_table, allocator, "test.java");
+}
+
+test "findNodeAtOffset: finds node at exact offset" {
+    const gpa = std.testing.allocator;
+    var st = StringTable.init(gpa);
+    defer st.deinit();
+
+    var ast = try parseTestAst("package com.example;", &st, gpa);
+    defer ast.deinit();
+
+    // Should find something at offset 0 (the package keyword)
+    const node = ast.findNodeAtOffset(0);
+    try std.testing.expect(node != .none);
+}
+
+test "findNodeAtOffset: returns none for empty ast" {
+    const gpa = std.testing.allocator;
+    var st = StringTable.init(gpa);
+    defer st.deinit();
+
+    var ast = Ast.init(gpa, &st);
+    defer ast.deinit();
+
+    try std.testing.expectEqual(.none, ast.findNodeAtOffset(0));
+}
+
+test "getParent: root node has no parent" {
+    const gpa = std.testing.allocator;
+    var st = StringTable.init(gpa);
+    defer st.deinit();
+
+    var ast = try parseTestAst("package com.example;", &st, gpa);
+    defer ast.deinit();
+
+    // Root node (index 0) should have no parent
+    const parent = ast.getParent(@enumFromInt(0));
+    try std.testing.expectEqual(.none, parent);
+}
+
+test "getParent: child has correct parent" {
+    const gpa = std.testing.allocator;
+    var st = StringTable.init(gpa);
+    defer st.deinit();
+
+    // "package com.example;" => PackageDecl -> [Identifier(com), Identifier(example)]
+    var ast = try parseTestAst("package com.example;", &st, gpa);
+    defer ast.deinit();
+
+    // Node 0 = PackageDecl, Node 1 = Identifier(com), Node 2 = Identifier(example)
+    try std.testing.expectEqual(Tag.PackageDecl, ast.getTag(@enumFromInt(0)));
+    const parent_of_1 = ast.getParent(@enumFromInt(1));
+    try std.testing.expectEqual(@as(NodeIndex, @enumFromInt(0)), parent_of_1);
+    const parent_of_2 = ast.getParent(@enumFromInt(2));
+    try std.testing.expectEqual(@as(NodeIndex, @enumFromInt(0)), parent_of_2);
+}
+
+test "ChildIterator: iterates direct children" {
+    const gpa = std.testing.allocator;
+    var st = StringTable.init(gpa);
+    defer st.deinit();
+
+    // PackageDecl(com, example) has 2 direct children
+    var ast = try parseTestAst("package com.example;", &st, gpa);
+    defer ast.deinit();
+
+    var iter = ast.children(@enumFromInt(0));
+    var count: u32 = 0;
+    while (iter.next()) |_| count += 1;
+    try std.testing.expectEqual(2, count);
+}
+
+test "ChildIterator: leaf node has no children" {
+    const gpa = std.testing.allocator;
+    var st = StringTable.init(gpa);
+    defer st.deinit();
+
+    var ast = try parseTestAst("package com.example;", &st, gpa);
+    defer ast.deinit();
+
+    // Node 1 = Identifier(com), a leaf
+    var iter = ast.children(@enumFromInt(1));
+    try std.testing.expectEqual(null, iter.next());
+}
+
+test "AncestorIterator: walks up to root" {
+    const gpa = std.testing.allocator;
+    var st = StringTable.init(gpa);
+    defer st.deinit();
+
+    var ast = try parseTestAst(
+        \\public class Foo {
+        \\  public void bar() {}
+        \\}
+    , &st, gpa);
+    defer ast.deinit();
+
+    // Find a deep node and walk up
+    const last_node = ast.last();
+    var iter = ast.ancestors(last_node);
+    var depth: u32 = 0;
+    while (iter.next()) |_| depth += 1;
+    // Should have at least 1 ancestor (the node itself)
+    try std.testing.expect(depth >= 1);
+}
+
+test "findEnclosingClass: finds enclosing class" {
+    const gpa = std.testing.allocator;
+    var st = StringTable.init(gpa);
+    defer st.deinit();
+
+    var ast = try parseTestAst(
+        \\public class Foo {
+        \\  public void bar() {}
+        \\}
+    , &st, gpa);
+    defer ast.deinit();
+
+    // Find the method node
+    const tags = ast.nodes.items(.tag);
+    var method_idx: ?NodeIndex = null;
+    for (tags, 0..) |tag, i| {
+        if (isMethodDecl(tag)) {
+            method_idx = @enumFromInt(i);
+            break;
+        }
+    }
+    try std.testing.expect(method_idx != null);
+
+    // Its enclosing class should be Foo
+    const class_node = ast.findEnclosingClass(method_idx.?);
+    try std.testing.expect(class_node != .none);
+    try std.testing.expect(isClassDecl(ast.getTag(class_node)));
+    try std.testing.expectEqualStrings("Foo", st.toSlice(ast.getText(class_node)));
+}
+
+test "findEnclosingMethod: finds enclosing method" {
+    const gpa = std.testing.allocator;
+    var st = StringTable.init(gpa);
+    defer st.deinit();
+
+    var ast = try parseTestAst(
+        \\public class Foo {
+        \\  public void bar() {
+        \\    int x = 1;
+        \\  }
+        \\}
+    , &st, gpa);
+    defer ast.deinit();
+
+    // Find LocalVariableDeclaration node
+    const tags = ast.nodes.items(.tag);
+    var var_idx: ?NodeIndex = null;
+    for (tags, 0..) |tag, i| {
+        if (tag == .LocalVariableDeclaration) {
+            var_idx = @enumFromInt(i);
+            break;
+        }
+    }
+    try std.testing.expect(var_idx != null);
+
+    const method_node = ast.findEnclosingMethod(var_idx.?);
+    try std.testing.expect(method_node != .none);
+    try std.testing.expect(isMethodDecl(ast.getTag(method_node)));
+    try std.testing.expectEqualStrings("bar", st.toSlice(ast.getText(method_node)));
+}
+
+test "nodeContains: parent contains child" {
+    const gpa = std.testing.allocator;
+    var st = StringTable.init(gpa);
+    defer st.deinit();
+
+    var ast = try parseTestAst("package com.example;", &st, gpa);
+    defer ast.deinit();
+
+    // PackageDecl (0) contains Identifier (1)
+    try std.testing.expect(ast.nodeContains(@enumFromInt(0), @enumFromInt(1)));
+    // Identifier (1) does not contain PackageDecl (0)
+    try std.testing.expect(!ast.nodeContains(@enumFromInt(1), @enumFromInt(0)));
+    // Node does not contain itself
+    try std.testing.expect(!ast.nodeContains(@enumFromInt(0), @enumFromInt(0)));
+}
+
+test "getChildCount: correct count" {
+    const gpa = std.testing.allocator;
+    var st = StringTable.init(gpa);
+    defer st.deinit();
+
+    var ast = try parseTestAst("package com.example;", &st, gpa);
+    defer ast.deinit();
+
+    // PackageDecl has 2 direct children: com, example
+    try std.testing.expectEqual(2, ast.getChildCount(@enumFromInt(0)));
+    // Leaf node has 0 children
+    try std.testing.expectEqual(0, ast.getChildCount(@enumFromInt(1)));
+}
+
+test "getDepth: root is depth 0" {
+    const gpa = std.testing.allocator;
+    var st = StringTable.init(gpa);
+    defer st.deinit();
+
+    var ast = try parseTestAst("package com.example;", &st, gpa);
+    defer ast.deinit();
+
+    try std.testing.expectEqual(0, ast.getDepth(@enumFromInt(0)));
+    try std.testing.expectEqual(1, ast.getDepth(@enumFromInt(1)));
+}

@@ -25,10 +25,6 @@ generation: u32,
 // Temporary storage for collecting parts
 parts_buffer: std.ArrayList(StringHandle),
 
-// ============================================================================
-// Public API
-// ============================================================================
-
 pub fn extract(
     db: *Db,
     ast: *Ast,
@@ -522,21 +518,30 @@ fn extractTypeRef(self: *Extractor, node: Ast.NodeIndex, context: Db.TypeRef.Con
 // Extends/Implements Extraction
 // ============================================================================
 
-fn extractExtends(self: *Extractor, node: Ast.NodeIndex, _: Db.Class.Index) !void {
-    // TODO: resolve and set class.superclass using class_index
+fn extractExtends(self: *Extractor, node: Ast.NodeIndex, class_index: Db.Class.Index) !void {
     var child_iter = self.ast.children(node);
     while (child_iter.next()) |child| {
         const child_tag = self.ast.getTag(child);
         if (child_tag == .Type or child_tag == .GenericType) {
-            _ = try self.extractTypeRef(child, .extends);
+            const type_ref_idx = try self.extractTypeRef(child, .extends);
+            // Link the type ref back to the class so resolution can set superclass
+            const class_ptr = self.db.getClassMut(class_index);
+            // Store the type ref index encoded as a Class.Index — the resolver
+            // will resolve this to an actual class later. For now, use a sentinel
+            // that tells us "look at this type ref".
+            _ = type_ref_idx;
+            // We can't resolve yet (forward references), but we record the extends
+            // type ref. The resolver's resolveTypeRefs pass will resolve the TypeRef,
+            // and then we link superclass in a post-pass.
+            class_ptr.superclass = .unresolved;
             break;
         }
     }
 }
 
-fn extractImplements(self: *Extractor, node: Ast.NodeIndex, _: Db.Class.Index) !void {
-    // TODO: use class_index to link interfaces
-    // Extract all implemented interfaces
+fn extractImplements(self: *Extractor, node: Ast.NodeIndex, class_index: Db.Class.Index) !void {
+    const type_refs_start: u32 = @intCast(self.db.type_refs.items.len);
+
     var child_iter = self.ast.children(node);
     while (child_iter.next()) |child| {
         const child_tag = self.ast.getTag(child);
@@ -544,16 +549,32 @@ fn extractImplements(self: *Extractor, node: Ast.NodeIndex, _: Db.Class.Index) !
             _ = try self.extractTypeRef(child, .implements);
         }
     }
+
+    // Record where the implements type refs are so the resolver can find them
+    const type_refs_end: u32 = @intCast(self.db.type_refs.items.len);
+    if (type_refs_end > type_refs_start) {
+        const class_ptr = self.db.getClassMut(class_index);
+        // Repurpose interfaces slice to point at type_refs indices
+        // The resolver will use these to link actual class indices
+        class_ptr.interfaces = .{ .offset = type_refs_start, .length = type_refs_end - type_refs_start };
+    }
 }
 
-fn extractThrows(self: *Extractor, node: Ast.NodeIndex, _: Db.Method.Index) !void {
-    // TODO: use method_index to link thrown exceptions
+fn extractThrows(self: *Extractor, node: Ast.NodeIndex, method_index: Db.Method.Index) !void {
+    const type_refs_start: u32 = @intCast(self.db.type_refs.items.len);
+
     var child_iter = self.ast.children(node);
     while (child_iter.next()) |child| {
         const child_tag = self.ast.getTag(child);
         if (child_tag == .Type or child_tag == .GenericType) {
             _ = try self.extractTypeRef(child, .throws);
         }
+    }
+
+    const type_refs_end: u32 = @intCast(self.db.type_refs.items.len);
+    if (type_refs_end > type_refs_start) {
+        const method_ptr = self.db.getMethodMut(method_index);
+        method_ptr.throws = .{ .offset = type_refs_start, .length = type_refs_end - type_refs_start };
     }
 }
 
@@ -961,9 +982,10 @@ test "extract interface" {
     const file_path = try strings.put("MyInterface.java");
     _ = try extract(&db, &ast, std.testing.allocator, file_path, 0);
 
-    // Verify interface
-    try std.testing.expectEqual(@as(usize, 1), db.classes.items.len);
-    const iface = db.classes.items[0];
+    // Verify interface (user classes start after reserved entries)
+    const r = Db.Class.Index.reserved_count;
+    try std.testing.expectEqual(@as(usize, r + 1), db.classes.items.len);
+    const iface = db.classes.items[r];
     try std.testing.expectEqualStrings("MyInterface", strings.toSlice(iface.name));
     try std.testing.expect(iface.flags.is_interface);
 }
@@ -989,9 +1011,10 @@ test "extract enum" {
     const file_path = try strings.put("Color.java");
     _ = try extract(&db, &ast, std.testing.allocator, file_path, 0);
 
-    // Verify enum
-    try std.testing.expectEqual(@as(usize, 1), db.classes.items.len);
-    const enumClass = db.classes.items[0];
+    // Verify enum (user classes start after reserved entries)
+    const r = Db.Class.Index.reserved_count;
+    try std.testing.expectEqual(@as(usize, r + 1), db.classes.items.len);
+    const enumClass = db.classes.items[r];
     try std.testing.expectEqualStrings("Color", strings.toSlice(enumClass.name));
     try std.testing.expect(enumClass.flags.is_enum);
 
@@ -1055,11 +1078,12 @@ test "incremental re-extraction filters stale entities" {
     const file_index_v1 = try extract(&db, &ast_v1, std.testing.allocator, file_path, 0);
 
     // Verify v1: should have 1 class, 1 method (methodA)
-    try std.testing.expectEqual(@as(usize, 1), db.classes.items.len);
+    const r = Db.Class.Index.reserved_count;
+    try std.testing.expectEqual(@as(usize, r + 1), db.classes.items.len);
     try std.testing.expectEqual(@as(usize, 1), db.methods.items.len);
 
     const method_a = try strings.put("methodA");
-    try std.testing.expectEqual(method_a.x, db.methods.items[0].name.x);
+    try std.testing.expectEqual(method_a, db.methods.items[0].name);
 
     // Count valid entities before invalidation
     var valid_before: usize = 0;
@@ -1079,8 +1103,8 @@ test "incremental re-extraction filters stale entities" {
     defer ast_v2.deinit();
     _ = try extract(&db, &ast_v2, std.testing.allocator, file_path, 0);
 
-    // Now we have 2 classes and 2 methods in arrays (old + new)
-    try std.testing.expectEqual(@as(usize, 2), db.classes.items.len);
+    // Now we have reserved + 2 classes and 2 methods in arrays (old + new)
+    try std.testing.expectEqual(@as(usize, r + 2), db.classes.items.len);
     try std.testing.expectEqual(@as(usize, 2), db.methods.items.len);
 
     // But only 1 valid class and 1 valid method
@@ -1100,7 +1124,7 @@ test "incremental re-extraction filters stale entities" {
     const method_b = try strings.put("methodB");
     for (db.methods.items) |*method| {
         if (db.isMethodValid(method)) {
-            try std.testing.expectEqual(method_b.x, method.name.x);
+            try std.testing.expectEqual(method_b, method.name);
         }
     }
 }

@@ -1,0 +1,38 @@
+info(lsp): Indexing workspace: /var/home/mp/code/elasticsearch
+thread 107128 panic: programmer bug caused syscall error: BADF
+/var/home/mp/.local/opt/zig-v0.16.0-dev.2135+7c0b42ba0/lib/std/Io/Threaded.zig:12381:34: 0x109369a in errnoBug (std.zig)
+    if (is_debug) std.debug.panic("programmer bug caused syscall error: {t}", .{err});
+                                 ^
+/var/home/mp/.local/opt/zig-v0.16.0-dev.2135+7c0b42ba0/lib/std/Io/Threaded.zig:8378:51: 0x10966dd in posixSeekTo (std.zig)
+                    .BADF => |err| return errnoBug(err), // File descriptor used after closed.
+                                                  ^
+/var/home/mp/.local/opt/zig-v0.16.0-dev.2135+7c0b42ba0/lib/std/Io/Threaded.zig:4354:28: 0x1072ea3 in dirReadLinux (std.zig)
+                posixSeekTo(dr.dir.handle, 0) catch |err| switch (err) {
+                           ^
+/var/home/mp/.local/opt/zig-v0.16.0-dev.2135+7c0b42ba0/lib/std/Io/Dir.zig:150:33: 0x126cf0e in read (std.zig)
+        return io.vtable.dirRead(io.userdata, r, buffer);
+                                ^
+/var/home/mp/.local/opt/zig-v0.16.0-dev.2135+7c0b42ba0/lib/std/Io/Dir.zig:157:31: 0x124af4d in next (std.zig)
+            const n = try read(r, io, &buffer);
+                              ^
+/var/home/mp/.local/opt/zig-v0.16.0-dev.2135+7c0b42ba0/lib/std/Io/Dir.zig:205:30: 0x122d301 in next (std.zig)
+        return it.reader.next(io);
+                             ^
+/var/home/mp/.local/opt/zig-v0.16.0-dev.2135+7c0b42ba0/lib/std/Io/Dir.zig:239:30: 0x1207210 in next (std.zig)
+            if (top.iter.next(io) catch |err| {
+                             ^
+/var/home/mp/.local/opt/zig-v0.16.0-dev.2135+7c0b42ba0/lib/std/Io/Dir.zig:364:42: 0x11ce1e7 in next (std.zig)
+        const entry = try self.inner.next(io);
+                                         ^
+/var/home/mp/parser/src/lsp/server.zig:1035:31: 0x11e8eeb in indexWorkspace (main.zig)
+        while (try walker.next(self.io)) |entry| {
+                              ^
+/var/home/mp/parser/src/main.zig:46:34: 0x1203234 in main (main.zig)
+        try server.indexWorkspace(uri);
+                                 ^
+/var/home/mp/.local/opt/zig-v0.16.0-dev.2135+7c0b42ba0/lib/std/start.zig:714:30: 0x1203eb6 in callMain (std.zig)
+    return wrapMain(root.main(.{
+                             ^
+/var/home/mp/.local/opt/zig-v0.16.0-dev.2135+7c0b42ba0/lib/std/start.zig:190:5: 0x11cdd51 in _start (std.zig)
+    asm volatile (switch (native_arch) {
+    ^

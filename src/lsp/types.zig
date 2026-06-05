@@ -189,6 +189,54 @@ pub const CompletionOptions = struct {
     resolveProvider: ?bool = null,
 };
 
+// ============================================================================
+// Completion
+// ============================================================================
+
+pub const CompletionParams = struct {
+    textDocument: TextDocumentIdentifier,
+    position: Position,
+};
+
+pub const CompletionItemKind = enum(u8) {
+    Text = 1,
+    Method = 2,
+    Function = 3,
+    Constructor = 4,
+    Field = 5,
+    Variable = 6,
+    Class = 7,
+    Interface = 8,
+    Module = 9,
+    Property = 10,
+    Unit = 11,
+    Value = 12,
+    Enum = 13,
+    Keyword = 14,
+    Snippet = 15,
+    Color = 16,
+    File = 17,
+    Reference = 18,
+    Folder = 19,
+    EnumMember = 20,
+    Constant = 21,
+    Struct = 22,
+    Event = 23,
+    Operator = 24,
+    TypeParameter = 25,
+
+    pub fn jsonStringify(self: CompletionItemKind, jws: anytype) !void {
+        try jws.write(@intFromEnum(self));
+    }
+};
+
+pub const CompletionItem = struct {
+    label: []const u8,
+    kind: ?CompletionItemKind = null,
+    detail: ?[]const u8 = null,
+    insertText: ?[]const u8 = null,
+};
+
 pub const ServerInfo = struct {
     name: []const u8,
     version: ?[]const u8 = null,

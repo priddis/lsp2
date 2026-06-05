@@ -4644,7 +4644,7 @@ fn testParseWithErrors(input: [:0]const u8, expected_error_count: usize) !Ast {
     const gpa = std.testing.allocator;
     var string_table = StringTable.init(gpa);
     defer string_table.deinit();
-    var ast = try Parser.parse(input, &string_table, gpa, "error_test.java");
+    const ast = try Parser.parse(input, &string_table, gpa, "error_test.java");
     // Note: We don't defer deinit here - caller is responsible
     try std.testing.expectEqual(expected_error_count, ast.parse_errors.items.len);
     return ast;
@@ -4827,4 +4827,3 @@ test "error_produces_ast" {
     // Should have at least the class declaration node
     try std.testing.expect(ast.nodes.len > 0);
 }
-
